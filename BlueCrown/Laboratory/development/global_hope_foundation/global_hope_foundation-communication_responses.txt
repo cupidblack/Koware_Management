@@ -12947,6 +12947,439 @@ Use the supplied signed executive letter as the unchanged authority document. Fo
 
 <<STOP GITHUB-3>>
 
+<<START GITHUB-4>>
+
+## Findings and recommended decisions
+
+I reviewed the flyer images, the project’s current Apps Script and implementation package, the archived v1 intake script, the outreach/waiting-list plan, and the prior platform responses. The package already contains substantial groundwork, but it was dated **26 November 2026**; as of **19 December**, its 4, 7 and 14 December outreach dates have passed. Reconfirm current occupancy, actual vacancies, costs, house rules, charter status and lease plans before reusing its messages. The 21 December viability check is near; the stated 31 December occupancy target and 31 January lease date also need reconfirmation.
+
+The flyer’s QR/printed route is `buzzjuice.net/hwoh`; it also lists `+233 50 952 7794` and the Foundation website. The back page covers the no-guarantee admission process, shared expenses and house sponsorship, but does not make clear which house is currently accepting enquiries or distinguish supporting an individual bed from supporting a house. I could not extract text from the one-page executives’ PDF, and external DNS was unavailable here, so neither its letter wording nor the flyer’s URLs have been verified. **Test the QR, short link and phone before distribution.** Keep the signed authorisation unchanged; use a separately approved cover letter for each institution.
+
+The current intake materials make a good start with closed-by-default forms and non-identifying email alerts. The public form should not request recovery history, treatment/discharge details, diagnoses, medication, sponsor identity or financial details. Keep these decisions:
+
+- **Waiting list:** After the adult’s consent is verified and a preliminary conversation is completed, offer an optional, non-financial waiting list for a suitable future vacancy. It is not a reservation or guarantee. Do not charge a down-payment to join it. Discuss any approved payment only when there is a real vacancy, written terms and a house decision.
+- **Length of stay and house rules:** Say there is no predetermined maximum stay **only if confirmed by the current house rules**; membership remains subject to those rules and applicable law. Do not promise that nobody can be asked to leave. Explain the actual substance-free policy before interview. Do not claim that a report—or a glass of wine outside the house—automatically causes removal; concerns need to be handled under the documented rules and a fair process.
+- **Sponsors and supervisors:** An adult’s own consent is required; the sponsor’s or supervisor’s permission does not replace it. Keep sponsorship enquiries separate from housing enquiries. Do not offer per-client or rent-linked referral commissions.
+- **Admission:** A preliminary interview is not a house interview or admission. The house’s residents decide under its governing documents. Confirm the applicable voting threshold; the Oxford House model’s usual new-member threshold is 80%.
+- **Availability platform:** For the pilot, have a named authorised coordinator update a restricted house register and publish only verified, dated aggregate availability. Do not let public form submitters change availability. Later, give verified house officers role-limited access with audit history; never expose resident identities or house documents on public posts.
+
+### Ready-to-send messages
+
+**First supervisor contact**
+
+> Good day. Hopeful Way Foundation is sharing information about peer-run, substance-free recovery housing based on the Oxford House model. We would welcome the opportunity to send you the flyer or give your team a short presentation. If you share the information with clients, please do so only with adults who want to learn more; no client names or treatment details are needed. An interested adult can contact Hopeful Way directly or use the flyer’s enquiry route once you have confirmed it is working. Would an information sheet or presentation be useful to your team?
+
+Once the current house, gender served, availability, costs and rules are verified, add those facts to the message. Supervisors can be encouraged to share the information with adults nearing discharge or who completed treatment in the past 3–6 months, without limiting enquiries to that group or disclosing anyone’s identity.
+
+**Message to forward to an adult**
+
+> Hopeful Way Foundation can explain its recovery-housing initiative. Oxford House is peer-run shared housing, not detox or medical treatment. The house has rules and shared responsibilities; residents interview and decide on new members. An enquiry does not guarantee a place. If you want information, and agree to be contacted, use the enquiry route shown on the flyer or contact Hopeful Way directly. You can ask questions or withdraw your enquiry.
+
+**Message to a sponsor**
+
+> Thank you for your interest in supporting recovery housing. Hopeful Way can discuss options such as sponsoring a bed, furniture, appliances or maintenance. These enquiries are handled separately from admissions. A sponsor does not decide whether someone is admitted or gain access to that person’s information through a contribution. Please contact Hopeful Way to discuss support; no client names or financial details are needed in an initial enquiry.
+
+For institutions, follow up once around Day 3, once around Day 7 with a useful approved resource, and once around Day 14. Stop when asked or when there is no interest. Follow up with applicants only through their chosen safe contact method.
+
+## Updated Apps Script
+
+This version creates three separate forms—adult housing interest, sponsorship, and supervisor presentation requests—so sponsor and institutional data are not mixed with applicant responses. It also creates a restricted workbook with a minimal pipeline and blank house-availability register. New forms start closed; the script sends generic alerts without names or answers. It does **not** make house availability public or allow house executives to edit data through a public form.
+
+Paste this into the existing **HWOH Intake v2** Apps Script project rather than creating a competing project. The code replaces the old script implementation when saved; the setup function removes known legacy triggers and does not create duplicates if rerun. Existing form responses remain in the legacy form until you archive them appropriately.
+
+```javascript
+const HWOH = Object.freeze({
+  TIME_ZONE: 'Africa/Accra',
+  ALERT_TO: 'support@buzzjuice.net',
+  BOOK_KEY: 'HWOH_V3_BOOK_ID',
+  FORM_KEYS: {
+    applicant: 'HWOH_V3_APPLICANT_FORM_ID',
+    sponsor: 'HWOH_V3_SPONSOR_FORM_ID',
+    supervisor: 'HWOH_V3_SUPERVISOR_FORM_ID'
+  },
+  STATUSES: [
+    'NEW', 'CONSENT-VERIFIED', 'CONTACTED', 'INFORMATION-SENT',
+    'PRELIMINARY-INTERVIEW', 'HOUSE-INTERVIEW', 'WAITLIST',
+    'ACCEPTED', 'MOVED-IN', 'DEFERRED', 'NOT-ACCEPTED',
+    'WITHDRAWN', 'CLOSED'
+  ]
+});
+
+function setupHwohIntake() {
+  const props = PropertiesService.getScriptProperties();
+  const book = getOrCreateBook_(props);
+  ensureSheet_(book, 'Pipeline', [
+    'Case reference', 'Form type', 'Form response ID', 'Received',
+    'Status', 'Adult consent verified?', 'Assigned staff',
+    'Next action', 'Next action date', 'Alert status'
+  ]);
+  ensureSheet_(book, 'House availability', [
+    'House name', 'Location', 'Housing scope', 'Capacity confirmed',
+    'Occupancy confirmed', 'Vacancies confirmed', 'Confirmed on',
+    'Confirmed by authorised officer', 'Costs/rules reviewed',
+    'Public availability wording', 'Next review date'
+  ]);
+
+  removeLegacyTriggers_();
+
+  formDefinitions_().forEach(function(spec) {
+    let form;
+    const existingId = props.getProperty(spec.key);
+
+    if (existingId) {
+      form = FormApp.openById(existingId);
+    } else {
+      form = FormApp.create(spec.title);
+      form.setAcceptingResponses(false);
+      form.setCollectEmail(false);
+      form.setLimitOneResponsePerUser(false);
+      form.setAllowResponseEdits(false);
+      form.setPublishingSummary(false);
+      form.setProgressBar(true);
+      form.setDescription(spec.description);
+      form.setConfirmationMessage(spec.confirmation);
+      addQuestions_(form, spec.type);
+      props.setProperty(spec.key, form.getId());
+    }
+
+    form.setDestination(FormApp.DestinationType.SPREADSHEET, book.getId());
+    ensureTrigger_(form);
+    console.log(spec.type + ' respondent URL: ' + form.getPublishedUrl());
+    console.log(spec.type + ' edit URL: ' + form.getEditUrl());
+    console.log(spec.type + ' accepting responses: ' + form.isAcceptingResponses());
+  });
+
+  console.log('Restricted workbook: ' + book.getUrl());
+  console.log('New forms remain closed until approved and published.');
+}
+
+function formDefinitions_() {
+  const notice =
+    'This is a voluntary enquiry, not an admission application or a bed reservation. ' +
+    'Hopeful Way Foundation uses the information submitted to respond to this enquiry ' +
+    'and coordinate next steps requested by the person submitting it. Responses are ' +
+    'stored in Google Forms and Sheets under the account that operates the forms. ' +
+    'Access must be restricted to named authorised staff before any form is opened. ' +
+    'Do not submit treatment records, diagnoses, medication details, test results, ' +
+    'identity numbers or other medical information. For access, correction or withdrawal, ' +
+    'contact support@buzzjuice.net.';
+
+  return [
+    {
+      key: HWOH.FORM_KEYS.applicant,
+      type: 'Adult housing interest',
+      title: 'Hopeful Way Oxford House — Adult Housing Interest',
+      description: notice,
+      confirmation:
+        'Thank you. Your voluntary enquiry has been received. A team member will contact ' +
+        'you using the method you selected. This is not an admission decision or a promise ' +
+        'of a bed. Contact support@buzzjuice.net to correct or withdraw your enquiry.'
+    },
+    {
+      key: HWOH.FORM_KEYS.sponsor,
+      type: 'Sponsorship',
+      title: 'Hopeful Way Oxford House — Sponsorship Enquiry',
+      description:
+        'Use this form to ask about supporting recovery housing. Do not include a resident’s ' +
+        'name, medical information, bank details or a promised contribution amount. ' + notice,
+      confirmation:
+        'Thank you. Hopeful Way will contact you about your support enquiry. This does not ' +
+        'create a commitment or give access to an applicant’s information.'
+    },
+    {
+      key: HWOH.FORM_KEYS.supervisor,
+      type: 'Institution presentation',
+      title: 'Hopeful Way Oxford House — Institution Information Request',
+      description:
+        'Use this form to request information or a presentation for your organisation. ' +
+        'Do not include client names, treatment details or other client information. ' + notice,
+      confirmation:
+        'Thank you. Hopeful Way will contact you about your information or presentation request.'
+    }
+  ];
+}
+
+function addQuestions_(form, type) {
+  if (type === 'Adult housing interest') {
+    list_(form, 'Who is completing this form?', [
+      'I am the adult interested in housing',
+      'I am helping an adult who has personally agreed to this enquiry'
+    ], true);
+    check_(form, 'Adult age confirmation',
+      'I confirm the person interested in housing is 18 or older.');
+    check_(form, 'Consent to this enquiry',
+      'I confirm the adult has freely agreed to this enquiry and understands Hopeful Way will confirm their wishes directly before proceeding.');
+    text_(form, 'Interested adult’s name', true);
+    text_(form, 'Safe phone number or email for the interested adult', true);
+    list_(form, 'Preferred safe contact method', [
+      'Phone call', 'WhatsApp', 'Email', 'Contact my authorised helper first'
+    ], true);
+    text_(form, 'Safe time to contact, if any', false);
+    list_(form, 'What information are you seeking?', [
+      'Current Ashiaman men’s residence — ask about verified availability',
+      'Future women’s housing — interest only, no current place promised',
+      'Another location — future interest only',
+      'General information only'
+    ], true);
+    text_(form, 'Preferred town or area, if relevant', false);
+    list_(form, 'When might you need housing or information?', [
+      'Within 30 days', 'In 1–3 months', 'Later than 3 months', 'Not sure / information only'
+    ], true);
+    list_(form, 'Would you like a sponsor or support person involved later?', [
+      'Yes', 'No', 'Not sure'
+    ], true);
+    check_(form, 'Housing expectations',
+      'I understand this is substance-free shared recovery housing, not detox or treatment; house rules apply; residents make admission decisions; and this enquiry does not guarantee a bed.');
+    check_(form, 'Privacy and follow-up',
+      'I have read the form description and agree that Hopeful Way may use these details to respond to this enquiry.');
+  } else if (type === 'Sponsorship') {
+    text_(form, 'Your name or organisation name', true);
+    text_(form, 'Safe phone number or email', true);
+    list_(form, 'Preferred contact method', ['Phone call', 'WhatsApp', 'Email'], true);
+    list_(form, 'What kind of support would you like to discuss?', [
+      'Sponsoring a resident’s bed',
+      'Furniture or household items',
+      'Appliances',
+      'Repairs or maintenance',
+      'General house development support',
+      'I would like information before deciding'
+    ], true);
+    text_(form, 'Town or area, if relevant', false);
+    check_(form, 'Sponsor enquiry consent',
+      'I agree that Hopeful Way may contact me about this support enquiry. I understand this does not guarantee a placement or give me access to a resident’s private information.');
+  } else {
+    text_(form, 'Institution or organisation', true);
+    text_(form, 'Your name and professional role', true);
+    text_(form, 'Official work phone or email', true);
+    list_(form, 'What would be useful?', [
+      'A short presentation for staff',
+      'An information sheet',
+      'A call to discuss the housing model',
+      'General information'
+    ], true);
+    list_(form, 'Preferred presentation format, if relevant', [
+      'In person', 'Online', 'No presentation requested yet'
+    ], true);
+    text_(form, 'Preferred dates or general timing, if relevant', false);
+    check_(form, 'Institution enquiry consent',
+      'I agree that Hopeful Way may contact me about this institutional enquiry. I have not included client-identifying or treatment information.');
+  }
+}
+
+function list_(form, title, values, required) {
+  form.addListItem().setTitle(title).setChoiceValues(values).setRequired(required);
+}
+
+function text_(form, title, required) {
+  form.addTextItem().setTitle(title).setRequired(required);
+}
+
+function check_(form, title, statement) {
+  form.addCheckboxItem()
+    .setTitle(title)
+    .setChoiceValues([statement])
+    .setRequired(true);
+}
+
+function getOrCreateBook_(props) {
+  const id = props.getProperty(HWOH.BOOK_KEY);
+  const book = id
+    ? SpreadsheetApp.openById(id)
+    : SpreadsheetApp.create('Hopeful Way Oxford House — Restricted Intake');
+  if (!id) props.setProperty(HWOH.BOOK_KEY, book.getId());
+  book.setSpreadsheetTimeZone(HWOH.TIME_ZONE);
+  return book;
+}
+
+function ensureSheet_(book, name, headers) {
+  let sheet = book.getSheetByName(name);
+  if (!sheet && name === 'Pipeline' && book.getSheets().length === 1 &&
+      book.getSheets()[0].getName() === 'Sheet1') {
+    sheet = book.getSheets()[0].setName(name);
+  }
+  if (!sheet) sheet = book.insertSheet(name);
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length)
+      .setValues([headers])
+      .setFontWeight('bold')
+      .setWrap(true);
+    sheet.setFrozenRows(1);
+    if (name === 'Pipeline') {
+      sheet.getRange(2, 5, sheet.getMaxRows() - 1, 1).setDataValidation(
+        SpreadsheetApp.newDataValidation()
+          .requireValueInList(HWOH.STATUSES, true)
+          .setAllowInvalid(false)
+          .build()
+      );
+      sheet.getRange('D:D').setNumberFormat('yyyy-mm-dd hh:mm');
+      sheet.getRange('I:I').setNumberFormat('yyyy-mm-dd');
+    }
+  }
+}
+
+function ensureTrigger_(form) {
+  const exists = ScriptApp.getProjectTriggers().some(function(trigger) {
+    return trigger.getHandlerFunction() === 'onHwohFormSubmit' &&
+      trigger.getTriggerSourceId() === form.getId();
+  });
+  if (!exists) {
+    ScriptApp.newTrigger('onHwohFormSubmit')
+      .forForm(form)
+      .onFormSubmit()
+      .create();
+  }
+}
+
+function removeLegacyTriggers_() {
+  const oldHandlers = [
+    'handleHopefulWaySubmission',
+    'reconcileHopefulWayIntake',
+    'onHopefulWayInterest'
+  ];
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    if (oldHandlers.indexOf(trigger.getHandlerFunction()) !== -1) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function onHwohFormSubmit(event) {
+  if (!event || !event.response || !event.source) {
+    throw new Error('This function requires a real form-submit trigger.');
+  }
+
+  const formId = event.source.getId();
+  const spec = formDefinitions_().find(function(item) {
+    return PropertiesService.getScriptProperties().getProperty(item.key) === formId;
+  });
+  if (!spec) throw new Error('Submitted form is not registered in this project.');
+
+  const book = SpreadsheetApp.openById(
+    PropertiesService.getScriptProperties().getProperty(HWOH.BOOK_KEY)
+  );
+  const sheet = book.getSheetByName('Pipeline');
+  const responseId = event.response.getId();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+
+  try {
+    const lastRow = sheet.getLastRow();
+    const ids = lastRow > 1
+      ? sheet.getRange(2, 3, lastRow - 1, 1).getValues().map(function(row) {
+          return row[0];
+        })
+      : [];
+    let rowNumber = ids.indexOf(responseId) + 2;
+    let reference;
+
+    if (rowNumber === 1) {
+      reference = makeReference_(responseId, event.response.getTimestamp());
+      sheet.appendRow([
+        reference, spec.type, responseId, event.response.getTimestamp(),
+        'NEW', 'NO — verify directly', '', 'Review consent and safe contact',
+        '', 'PENDING'
+      ]);
+      rowNumber = sheet.getLastRow();
+    } else {
+      reference = sheet.getRange(rowNumber, 1).getValue();
+      if (sheet.getRange(rowNumber, 10).getValue() === 'SENT') return;
+    }
+
+    try {
+      MailApp.sendEmail(
+        HWOH.ALERT_TO,
+        'Hopeful Way intake: new ' + spec.type.toLowerCase() + ' enquiry',
+        'A new enquiry was received. Internal reference: ' + reference + '.\n' +
+        'Open the restricted response workbook using an authorised account: ' +
+        book.getUrl() + '\nNo applicant or sponsor answers are included in this email.'
+      );
+      sheet.getRange(rowNumber, 10).setValue('SENT');
+    } catch (error) {
+      sheet.getRange(rowNumber, 10).setValue('FAILED — review Apps Script execution');
+      throw error;
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function makeReference_(responseId, timestamp) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(responseId)
+  );
+  const token = digest.map(function(byte) {
+    return ('0' + (byte & 255).toString(16)).slice(-2);
+  }).join('').slice(0, 12).toUpperCase();
+  return 'HWOH-' + Utilities.formatDate(timestamp, HWOH.TIME_ZONE, 'yyyy') + '-' + token;
+}
+
+function publishHwohForms() {
+  if (PropertiesService.getScriptProperties()
+      .getProperty('HWOH_APPROVED_TO_PUBLISH') !== 'YES') {
+    throw new Error('Obtain approval first; then set HWOH_APPROVED_TO_PUBLISH to YES.');
+  }
+  registeredForms_().forEach(function(form) {
+    form.setAcceptingResponses(true);
+  });
+  showHwohLinks();
+}
+
+function pauseHwohForms() {
+  registeredForms_().forEach(function(form) {
+    form.setAcceptingResponses(false);
+  });
+  console.log('All HWOH forms are closed to responses.');
+}
+
+function closeLegacyHwohV2Form() {
+  const id = PropertiesService.getScriptProperties().getProperty('FORM_ID');
+  if (!id) throw new Error('No legacy FORM_ID was found in this project.');
+  FormApp.openById(id).setAcceptingResponses(false);
+  console.log(
+    'Legacy form closed. Preserve its responses until the approved retention and migration review is complete.'
+  );
+}
+
+function registeredForms_() {
+  const props = PropertiesService.getScriptProperties();
+  return formDefinitions_().map(function(spec) {
+    const id = props.getProperty(spec.key);
+    if (!id) throw new Error('Run setupHwohIntake first; missing ' + spec.type + ' form.');
+    return FormApp.openById(id);
+  });
+}
+
+function showHwohLinks() {
+  registeredForms_().forEach(function(form) {
+    console.log(form.getTitle() + ' — ' + form.getPublishedUrl());
+  });
+  console.log('Restricted workbook — ' +
+    SpreadsheetApp.openById(
+      PropertiesService.getScriptProperties().getProperty(HWOH.BOOK_KEY)
+    ).getUrl());
+}
+```
+
+## Install and launch it safely
+
+1. **Start with the existing project.** Sign in to the Foundation-controlled Google account that owns “HWOH Intake v2.” Before replacing code, save a private backup of the current script and identify the existing form and spreadsheet. Do not put responses, IDs, signed letters or credentials in the public repository.
+2. **Replace the project code.** Open the existing project at `script.google.com`, replace the old source with the complete script above, and save it. This updates the implementation in place rather than creating a second Apps Script project.
+3. **Run `setupHwohIntake()`.** Review the requested Google permissions before authorising. The function creates three closed forms and a restricted workbook; it does not open them to the public. Check the execution log for the actual respondent URLs and workbook URL.
+4. **Review access and content.** Ensure the owner account is Foundation-controlled, MFA is enabled, and only named authorised staff can access the forms and workbook. Approve the privacy notice and retention procedure with the responsible Foundation privacy lead before collecting real enquiries. The proposed 90-day review of inactive, non-admitted enquiries should not be treated as approved policy until confirmed.
+5. **Test with synthetic entries.** Test each form from a logged-out mobile browser. Confirm each form records responses in the workbook, the correct generic alert reaches the monitored mailbox, the alert contains no form answers, and no respondent can view others’ responses. Delete the test submissions from both the Forms response store and the linked response tabs.
+6. **Retire the old intake form.** Once the replacement forms have passed testing, run `closeLegacyHwohV2Form()`. The old V2 form’s responses are not deleted by this function. Preserve or delete them only under the approved retention policy. The old script source has already been replaced; remove any remaining legacy project copies or triggers only after confirming they are no longer in use.
+7. **Connect the flyer route.** Make `buzzjuice.net/hwoh` open a simple mobile landing page with separate buttons for **Housing interest**, **Sponsor support**, and **Institution presentation**. Use the actual respondent URLs printed in the execution log. Test the QR and short link on mobile data before distributing the flyer. Do not publish a guessed URL or an Apps Script edit link.
+8. **Open the forms only after approval.** In Script Properties, set `HWOH_APPROVED_TO_PUBLISH` to `YES` only after all privacy, house-fact, availability and access checks pass. Then run `publishHwohForms()`. Use `pauseHwohForms()` to close all three forms if a problem arises.
+9. **Delete old data only after review.** Replacing the project removes the old code implementation, but historical form responses may still need to be retained. After the approved transfer/retention review, manually move the old form and its response spreadsheet to Drive trash if deletion is authorised; verify that no exports or copies remain.
+
+For the longer-term house-management platform, use a separate authenticated house-officer workflow: verified individual accounts, per-house permissions, audit logs, and a central approval step before vacancy information becomes public. The Google Form MVP is not a secure house-document portal.
+
+No repository files were changed, and the script has not been run or authorised in Google. The flyer’s links and contact details, the current house facts, and the scanned executives’ letter still need owner verification before launch.
+
+<<STOP GITHUB-4>>
+
 <<START CLAUDE-1>>
 
 I'm writing the refactored Apps Script and syntax-checking it before I give you the full strategy and setup.
