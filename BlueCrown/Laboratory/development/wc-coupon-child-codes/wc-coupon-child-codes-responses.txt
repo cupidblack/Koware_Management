@@ -1,0 +1,1187 @@
+<<START COPILOT-1>>
+
+NULL
+
+<<STOP COPILOT-1>>
+
+<<START CHATGPT-1>>
+
+# **WooCommerce Coupon Child-Code Generator — Technical Proposal**
+
+
+
+Recommended architecture
+
+Single-file MU plugin
+
+IAPD database
+
+
+
+I recommend developing this as a **WooCommerce Coupon Management and Serialisation plugin**, initially implemented as one standalone WordPress must-use PHP plugin.
+
+The system should do considerably more than generate random coupon codes. It should provide a controlled lifecycle for creating, distributing, redeeming, tracking and auditing unique service-card codes.
+
+The central architectural principle should be:
+
+**One parent coupon → many unique child codes → one shared set of coupon rules → individually controlled redemption.**
+
+This will allow Koware/Buzzjuice to issue thousands of individually identifiable service cards without having to create thousands of separate WooCommerce coupons.
+
+# **1. Review of the supplied resources**
+
+I examined the relevant source implementations in the supplied GitHub repository, concentrating on WooCommerce coupon management, coupon validation, checkout processing, coupon usage tracking, and MyCred's point-management API.
+
+## **1.1 WooCommerce**
+
+[Best WooCommerce Hosting: Tested & Ranked in 2025](https://images.openai.com/static-rsc-4/Qf4pKvJpo_MBhKSifdJZRPyv4ZwGH8a0vwmsv5cAEjHodoauYrvcHk8QLWkINts9yLZyIZpev2Vx0KcB9M2mKvquKt3eIFyFGjA15rGXY3ecI4UHkLQAu8ba4Vi8_hkAX4NeTKyRc_hOqF6fDMOry11J9d0fbZ9PxwcApAGIl9s?purpose=inline)
+
+**WooCommerce**
+
+Repository version: 11.1.0
+
+[Supplied WooCommerce source](https://github.com/cupidblack/buzzjuice.net/tree/main/wp-content/plugins/woocommerce?utm_source=chatgpt.com)
+
+The important implementation details are:
+
+| Component                          | Relevance                                 |
+| ---------------------------------- | ----------------------------------------- |
+| `WC_Coupon`                        | Represents and validates coupon objects.  |
+| Coupon data store                  | Retrieves and persists coupon properties. |
+| `WC_Cart::apply_coupon()`          | Handles coupon application at checkout.   |
+| `woocommerce_get_shop_coupon_data` | Supports custom virtual coupons.          |
+| `woocommerce_applied_coupon`       | Signals successful coupon application.    |
+| Coupon usage data store            | Tracks usage counts and users.            |
+
+### **An important architectural discovery**
+
+WooCommerce provides the `woocommerce_get_shop_coupon_data` filter, which allows a plugin to create a coupon dynamically without creating an actual WooCommerce coupon post.
+
+This is particularly interesting for our implementation.
+
+A child code can resolve to the parent coupon's properties, allowing it to inherit:
+
+- Discount type.
+- Discount amount.
+- Free shipping.
+- Product restrictions.
+- Excluded products.
+- Product categories.
+- Minimum and maximum spend.
+- Expiry date.
+- Individual-use restrictions.
+- Email restrictions.
+- Other relevant coupon properties.
+
+However, there is an important limitation.
+
+WooCommerce's virtual coupon implementation explicitly assigns an ID of zero. Consequently, its normal coupon usage-count mechanisms do not automatically update the original parent coupon.
+
+We must implement additional usage accounting rather than assume that inheriting the parent's properties also inherits its usage tracking.
+
+**My recommendation:** Use virtual child coupons with a dedicated redemption and usage-management layer. This avoids creating duplicate WooCommerce coupons while retaining the parent as the source of truth.
+
+The additional accounting must integrate with the actual WooCommerce order lifecycle.
+
+## **1.2 MyCred**
+
+[Discover the 6 best Gamification plugins for WordPress in 2026](https://images.openai.com/static-rsc-4/7u9jHUOAZ5vLhyE1LJ87euxpiIO43jJqAqeHsQKQgwByi1qlTIO8JNIPm7WcwKabAhHKvgsybu604i_BYbYlX2yjk7Ab5DuOmfe8TipK1aHKkahxsDbJ1pnkZOOWyYc6Shqvg44fWZLfNJJfEcx4arfru8twZJheQ-Muk5kVOQM?purpose=inline)
+
+**myCred**
+
+[Supplied MyCred source](https://github.com/cupidblack/buzzjuice.net/tree/main/wp-content/plugins/mycred?utm_source=chatgpt.com)
+
+The supplied implementation provides the relevant functions:
+
+| Function             | Purpose                                     |
+| -------------------- | ------------------------------------------- |
+| `mycred_get_types()` | Retrieves available point types.            |
+| `mycred_add()`       | Credits or debits a user's points.          |
+| `mycred_subtract()`  | Explicitly deducts points.                  |
+| `mycred()`           | Retrieves the relevant point-type instance. |
+
+An important discovery is that `mycred_add()` accepts a negative amount, allowing deductions through the same underlying API.
+
+For clarity and maintainability, I recommend using `mycred_add()` for credits and `mycred_subtract()` for deductions.
+
+We should never update MyCred's balance directly in its database. Doing so would bypass its transaction log, hooks and other accounting mechanisms.
+
+## **1.3 Shared database helper**
+
+The supplied `shared/db_helpers.php` provides:
+
+- `IAPD_DB_HOST`
+- `IAPD_DB_USER`
+- `IAPD_DB_PASS`
+- `IAPD_DB_NAME`
+- `get_iapd_db_conn()`
+
+Source: [db_helpers.php](https://github.com/cupidblack/buzzjuice.net/blob/main/shared/db_helpers.php?utm_source=chatgpt.com)
+
+This is suitable for our implementation.
+
+The plugin should:
+
+1. Load the existing shared helper.
+2. Use `get_iapd_db_conn()` for IAPD database operations.
+3. Never duplicate database credentials.
+4. Never create a separate database connection configuration.
+5. Verify that the configured IAPD database is `koware_iapd`.
+6. Handle connection failures gracefully.
+
+One important detail: the database name comes from the environment configuration. We should verify that the production `.env` configuration actually resolves `IAPD_DB_NAME` to `koware_iapd`, rather than silently assuming it.
+
+# **2. Recommended system architecture**
+
+I recommend separating the system into four logical components, even though they will initially reside in one PHP file.
+
+**WooCommerce coupon**
+
+# **A1B2**
+
+Parent coupon · Source of truth
+
+Generation engine
+
+**Child 001**
+
+**A1B2-1234567**
+
+**Child 002**
+
+**A1B2-7654321**
+
+**Child 003**
+
+**A1B2-9876543**
+
+**IAPD database**
+
+Parent configuration
+
+Stored
+
+Individual child codes
+
+Unique
+
+Redemption records
+
+Audited
+
+**WooCommerce**
+
+Discount applied
+
+**MyCred**
+
+Optional points transaction
+
+The four logical components are:
+
+1. Parent coupon configuration.
+2. Child-code generation and management.
+3. Redemption and accounting.
+4. Export and service-card production.
+
+This structure will make it possible to expand the plugin later without having to redesign its underlying data model.
+
+# **3. Parent coupon configuration**
+
+A new section should appear within the WooCommerce coupon editing interface.
+
+I suggest naming it:
+
+**Service Card & Child Codes**
+
+The section should be available when creating a new coupon and editing an existing coupon.
+
+### **Proposed configuration fields**
+
+| Setting                  | Default  | Description                          |
+| ------------------------ | -------- | ------------------------------------ |
+| Enable child codes       | Disabled | Activates child-code functionality.  |
+| Number of child codes    | 0        | Number to generate.                  |
+| Code arrangement         | Suffix   | Suffix, prefix or independent.       |
+| Code length              | 7        | Number of random characters.         |
+| Separator                | `-`      | Separates parent and child portions. |
+| Character set            | A-Z, 0-9 | Configurable character selection.    |
+| Maximum uses per child   | 1        | Redemption limit per child.          |
+| Allow additional batches | Yes      | Generate more codes later.           |
+
+### **Code arrangement**
+
+Default
+
+**Suffix**
+
+# **A1B2-1234567**
+
+Parent code followed by unique identifier.
+
+**Prefix**
+
+# **1234567-A1B2**
+
+Unique identifier followed by parent code.
+
+**Independent**
+
+# **1234567**
+
+Standalone code resolved internally to its parent.
+
+The length setting should apply to the randomly generated portion, excluding the parent coupon and separator.
+
+I recommend using cryptographically secure random generation, with `random_int()` or `random_bytes()`, and an alphabet that avoids visually confusing characters such as O/0 and I/1.
+
+The system should also allow an administrator to select a different character set if required.
+
+### **Additional generation controls**
+
+I would introduce:
+
+- Generate codes.
+- Generate additional batch.
+- View generated codes.
+- Download CSV.
+- View redemption statistics.
+- Disable remaining unused codes.
+- Regenerate unused codes (only through an explicit controlled operation).
+
+Generated codes must never be silently replaced when someone edits and saves the parent coupon.
+
+That is particularly important because the codes may already have been printed on physical cards.
+
+# **4. IAPD database design**
+
+This is one of the most important decisions in the project.
+
+Your original proposal suggests keeping the generated codes and used codes in fields within a row representing the parent coupon.
+
+I would improve that approach.
+
+**Use a relational database structure instead of storing all child codes in a JSON field or comma-separated string.**
+
+The reason is that individual codes need to be searchable, independently redeemable, exportable, trackable and protected against simultaneous redemption.
+
+Storing everything in one field would eventually make these operations unnecessarily difficult.
+
+I recommend three principal tables, with an optional fourth table for generation batches.
+
+## **4.1 Parent coupon table**
+
+Suggested name:
+
+`iapd_wc_coupon_batches`
+
+One record represents the child-code configuration and generation history for a WooCommerce parent coupon.
+
+| Field             | Purpose                          |
+| ----------------- | -------------------------------- |
+| id                | Internal primary key             |
+| wc_coupon_id      | WooCommerce parent coupon ID     |
+| parent_code       | Original coupon code             |
+| enabled           | Child-code functionality enabled |
+| code_format       | suffix, prefix, independent      |
+| code_length       | Random character length          |
+| separator         | Code separator                   |
+| character_set     | Permitted characters             |
+| max_child_uses    | Default usage limit              |
+| mycred_enabled    | Enable points adjustment         |
+| mycred_point_type | Selected MyCred type             |
+| mycred_amount     | Points amount                    |
+| mycred_operation  | credit or debit                  |
+| total_generated   | Total generated codes            |
+| created_at        | Creation timestamp               |
+| updated_at        | Last modification                |
+
+A unique constraint should prevent multiple active configurations for the same WooCommerce coupon ID.
+
+## **4.2 Individual child-code table**
+
+Suggested name:
+
+`iapd_wc_coupon_codes`
+
+This table is the central record of every issued service-card code.
+
+| Field            | Purpose                             |
+| ---------------- | ----------------------------------- |
+| id               | Primary key                         |
+| batch_id         | Associated generation batch         |
+| parent_coupon_id | WooCommerce parent coupon ID        |
+| parent_code      | Original parent code                |
+| child_code       | Complete generated code             |
+| normalized_code  | Normalized unique lookup value      |
+| status           | Available, reserved, used, disabled |
+| max_uses         | Maximum permitted uses              |
+| usage_count      | Number of completed redemptions     |
+| created_at       | Generation timestamp                |
+| first_used_at    | First successful redemption         |
+| last_used_at     | Most recent redemption              |
+
+Important database constraints:
+
+- `normalized_code` must have a unique index across the entire table.
+- Parent coupon IDs must be indexed.
+- Batch IDs must be indexed.
+- Status must be indexed.
+- All tables should use InnoDB and `utf8mb4`.
+
+This prevents the same child code from being generated for two different parent coupons.
+
+It also provides an efficient lookup mechanism at checkout.
+
+## **4.3 Redemption history table**
+
+Suggested name:
+
+`iapd_wc_coupon_redemptions`
+
+Each successful redemption gets its own record.
+
+| Field             | Purpose                              |
+| ----------------- | ------------------------------------ |
+| id                | Redemption record ID                 |
+| child_code_id     | Associated child code                |
+| order_id          | WooCommerce order                    |
+| user_id           | WordPress customer ID                |
+| customer_email    | Customer email                       |
+| redemption_status | Reserved, completed, reversed        |
+| redeemed_at       | Redemption timestamp                 |
+| points_status     | Pending, completed, failed, reversed |
+| points_amount     | Actual points transaction            |
+| points_type       | MyCred point type                    |
+| mycred_reference  | MyCred transaction reference         |
+
+A unique constraint should prevent the same order from being recorded twice against the same child code.
+
+This is essential for idempotency: WooCommerce may execute order-related hooks more than once.
+
+## **4.4 Generation batches**
+
+I also recommend an optional table:
+
+`iapd_wc_coupon_generation_batches`
+
+This provides an audit trail when additional codes are generated over time.
+
+For example:
+
+| Batch | Parent | Generated | Date        |
+| ----- | ------ | --------- | ----------- |
+| B001  | A1B2   | 1,000     | 27 Dec 2026 |
+| B002  | A1B2   | 500       | 5 Jan 2027  |
+| B003  | A1B2   | 2,000     | 15 Feb 2027 |
+
+It allows you to identify which production run produced a particular service card.
+
+This becomes useful when different batches are distributed through different organisations, outlets, campaigns or promotional activities.
+
+### **Why not store a separate used-codes array?**
+
+The child-code table itself should be the authoritative source of usage status.
+
+The used-code list can be generated from:
+
+- `status`
+- `usage_count`
+- Redemption history.
+
+This is safer than maintaining a separate JSON list that could become inconsistent with the actual redemption records.
+
+If a summary of used codes is needed, it can be retrieved through a database query.
+
+# **5. Child-code generation engine**
+
+The generation engine should be designed to guarantee uniqueness, even when multiple administrators generate codes simultaneously.
+
+### **Generation procedure**
+
+1. Administrator saves the parent coupon.
+2. Administrator opens the Service Card & Child Codes section.
+3. Specifies the number of codes.
+4. Selects the format and other options.
+5. Clicks Generate.
+6. Plugin validates the configuration.
+7. Plugin checks existing WooCommerce coupon codes.
+8. Plugin checks previously generated IAPD child codes.
+9. Generates random identifiers.
+10. Attempts database insertion.
+11. Database uniqueness constraints reject any collision.
+12. Failed collisions are regenerated.
+13. Successful records are associated with the relevant batch.
+14. Generation summary is displayed.
+
+### **Example**
+
+Suppose the administrator requests 1,000 codes for coupon A1B2.
+
+**Generation results**
+
+# **1,000**
+
+Successfully generated
+
+# **0**
+
+Failed insertions remaining
+
+# **1,000**
+
+Available for distribution
+
+# **0**
+
+Already redeemed
+
+Illustrative generation result, not a live database operation.
+
+The generation process should use database transactions where possible.
+
+For large requests, generation should be processed in manageable batches rather than one enormous database operation.
+
+### **Important code-management rules**
+
+- Never reuse a previously issued code.
+- Never reuse a redeemed code.
+- Never silently delete historical codes.
+- Never allow an administrator to edit an individual code into another code.
+- Disabling a code must preserve its history.
+- Deleting a parent coupon must not automatically erase its child-code records.
+- Editing the parent coupon must not invalidate existing child codes.
+
+For example, if A1B2 changes from a 20% discount to a 15% discount, its children should automatically reflect the new discount rules.
+
+That is one of the biggest benefits of the parent-child architecture.
+
+# **6. Checkout and coupon redemption**
+
+This component requires particular attention because it is responsible for ensuring that codes cannot be abused.
+
+## **6.1 How checkout should work**
+
+When a customer enters a child code:
+
+1. WooCommerce receives the submitted code.
+2. The plugin checks whether it is an independently generated child code or a formatted child code.
+3. The IAPD database is queried.
+4. The plugin verifies that the code exists.
+5. It checks whether the code is enabled.
+6. It checks whether its usage limit has been reached.
+7. It retrieves the associated parent WooCommerce coupon.
+8. It creates a virtual coupon using the parent's current properties.
+9. WooCommerce performs its normal coupon validation.
+10. If valid, the discount is applied normally.
+
+The original parent coupon remains unchanged.
+
+## **6.2 Shared coupon properties**
+
+The child code must behave as though the original parent coupon was entered.
+
+For example:
+
+| Attribute            | Parent            | Child |
+| -------------------- | ----------------- | ----- |
+| Discount type        | Percentage        | Same  |
+| Discount amount      | 20%               | Same  |
+| Expiry               | 31 Jan 2027       | Same  |
+| Minimum spend        | GHS 100           | Same  |
+| Product restrictions | Selected products | Same  |
+| Free shipping        | Disabled          | Same  |
+| Individual use       | Enabled           | Same  |
+| Email restrictions   | Configured emails | Same  |
+
+There should be no independent copying of coupon settings that can become outdated.
+
+## **6.3 Parent usage accounting**
+
+There are two separate usage limits to consider:
+
+**A. Parent coupon usage limit**
+
+The parent coupon's native WooCommerce usage limit must remain effective across both the original coupon and all child codes.
+
+**B. Child coupon usage limit**
+
+Each child code has its own configurable maximum usage count.
+
+For example:
+
+- Parent coupon: A1B2.
+- Parent usage limit: 500.
+- Child codes: 1,000.
+- Child maximum uses: 1 each.
+
+Even though 1,000 child codes exist, only 500 total successful redemptions should be permitted if the parent usage limit is 500.
+
+If a child has a maximum usage count of three, that individual code can be redeemed three times, subject to the parent's overall restrictions.
+
+### **Critical implementation detail**
+
+WooCommerce's native coupon data store increments usage against coupon IDs, but virtual coupons have no parent ID.
+
+Therefore, the plugin must explicitly maintain the relationship between child redemption and parent coupon usage.
+
+I recommend:
+
+- Use the real parent coupon object to maintain native parent usage counts.
+- Maintain individual child usage counts in IAPD.
+- Check both limits before accepting a redemption.
+- Maintain parent-level customer usage restrictions.
+- Account for pending orders and reserved redemptions.
+- Release reservations when an order is cancelled or payment fails.
+
+This preserves the native parent coupon's aggregate usage accounting without creating duplicate coupon posts.
+
+## **6.4 Reservation and concurrent redemption protection**
+
+This is another feature I would consider mandatory.
+
+Imagine two customers attempting to redeem the same one-use code at almost exactly the same time.
+
+If the plugin only checks the usage count when the coupon is applied, both customers could pass validation.
+
+We need a reservation mechanism.
+
+Recommended lifecycle:
+
+1. **Available**
+
+   Child code has not been reserved or redeemed.
+2. **Reserved**
+
+   A checkout/order has temporarily reserved the code.
+3. **Redeemed**
+
+   The associated order has successfully completed the relevant payment lifecycle.
+4. **Released**
+
+   The order failed, was cancelled or the reservation expired.
+
+The reservation operation must use InnoDB transactions and row-level locking, such as `SELECT ... FOR UPDATE`.
+
+Reservations should have configurable expiry, with a sensible default, and an automated cleanup process.
+
+A pending order must not permanently consume a physical service-card code simply because the customer abandoned checkout.
+
+For maximum reliability, the first implementation should explicitly support the classic WooCommerce checkout and the WooCommerce Store API/Blocks checkout through their respective order-creation and payment lifecycle hooks.
+
+# **7. MyCred integration**
+
+I recommend making MyCred integration optional at the parent coupon level.
+
+It should not be a mandatory dependency.
+
+If MyCred is inactive, the coupon generator and redemption system must continue working normally.
+
+## **7.1 Proposed settings**
+
+| Setting                  | Description                        |
+| ------------------------ | ---------------------------------- |
+| Enable MyCred adjustment | Enable/disable integration         |
+| Point type               | Select available MyCred point type |
+| Operation                | Credit or debit                    |
+| Amount                   | Number of points                   |
+| Transaction reference    | Plugin-specific reference          |
+| Transaction description  | Custom ledger description          |
+
+The administrator should be able to select any registered MyCred point type.
+
+The plugin should dynamically retrieve the available types through `mycred_get_types()`.
+
+It must not hardcode `mycred_default`.
+
+## **7.2 Credit and debit examples**
+
+Suppose a parent coupon has these settings:
+
+- Parent: A1B2.
+- MyCred point type: `mycred_default`.
+- Amount: 50.
+- Operation: Credit.
+
+When the customer successfully redeems A1B2-1234567, the system awards 50 points.
+
+Alternatively, the administrator could configure a deduction of 50 points.
+
+### **When should the points be adjusted?**
+
+I strongly recommend that the adjustment occur after successful payment, not immediately after the customer enters the coupon.
+
+Applying a coupon does not mean an order has been completed.
+
+Otherwise, abandoned checkouts could result in points being credited or deducted without a successful purchase.
+
+Recommended process:
+
+1. Coupon successfully applied.
+2. Order created.
+3. Child code reserved.
+4. Payment succeeds.
+5. Redemption is committed.
+6. MyCred transaction is executed.
+7. Transaction result is recorded in IAPD.
+
+### **MyCred transaction protection**
+
+Every transaction must be idempotent.
+
+A unique transaction reference should be created using the plugin identifier, order ID and child-code ID.
+
+For example:
+
+`iapd_coupon_child_12345_789`
+
+This prevents duplicate point adjustments if WooCommerce repeats an order-status hook.
+
+There should also be a retry mechanism for failed MyCred operations.
+
+One additional rule: if a guest customer redeems a code, MyCred cannot credit an account until a WordPress user account is associated with the order. The coupon redemption should still succeed, with the points transaction marked as pending or ineligible according to the configured policy.
+
+I also recommend recording points reversals separately when orders are refunded, with the reversal policy configurable rather than silently changing historical transactions.
+
+# **8. CSV export and service-card production**
+
+This should be one of the most polished parts of the plugin because it connects the digital coupon system to physical service-card production.
+
+The objective is to make the process as straightforward as:
+
+**Generate → Export → Design → Serialise → Print → Distribute.**
+
+## **8.1 Export functionality**
+
+The administrator should be able to export:
+
+- All generated child codes.
+- Only unused codes.
+- Only redeemed codes.
+- Only disabled codes.
+- Codes from a selected generation batch.
+- A specified number of codes.
+- Codes belonging to a particular parent coupon.
+
+The export should be generated dynamically from IAPD rather than from cached data.
+
+## **8.2 Recommended CSV structure**
+
+I recommend the following columns:
+
+| Column        | Example      |
+| ------------- | ------------ |
+| parent_coupon | A1B2         |
+| child_code    | A1B2-1234567 |
+| serial_number | 000001       |
+| batch_number  | B001         |
+| status        | available    |
+| max_uses      | 1            |
+| usage_count   | 0            |
+| expiry_date   | 2027-01-31   |
+| qr_payload    | A1B2-1234567 |
+
+The export should support UTF-8 encoding and properly escaped CSV values.
+
+I would also include an option to export only the fields needed by a graphic-design application.
+
+## **8.3 Photoshop, Illustrator and other applications**
+
+[把Excel資料批量填入Photoshop模板 (Image - Variables - Define - Data Sets) | 我的倉庫 | ouoholly](https://images.openai.com/static-rsc-4/0dfrypCkxqbXczbquacKcFA9P9DWAI47RXv5utgXnNgupVDUx2CpxKOLuy0T8Zbn8K8BwQH5gBzXaYzr0E2BJtawV-Me2u71Br-S_9YfXY4QD9NAvWDJgc0_sT_6ZT2GJjybc5EQXyWQmpXi9dX4hhX7aDavZoWRhm05cynpYH8?purpose=inline)
+
+**Adobe Photoshop**
+
+Variables and Data Sets for replacing text and other supported elements.
+
+[Update Multiple Artboards from an Imported CSV Variable Library | Adobe DME](https://images.openai.com/static-rsc-4/VyyhYSqXJKvR-2t19ZbwaZTbezPUwrbaK-E_HWaUDlKElEZl2WSidvY0AKPYn1glkMHU0v1tvcXL0Q8F0vZR9KLu4-MKzMDHIcpIxOXDtUcPGsjLVl4Q5WXYs6VcolloUQ1UScXRAf4O2HsdVV8S79YNwmd3VP6SULWWIbfKtb8?purpose=inline)
+
+**Adobe Illustrator**
+
+Variable-data workflows for serialised artwork.
+
+[Data Merge InDesign: A Quick Tutorial (Updated 2021)  | Redokun Blog](https://images.openai.com/static-rsc-4/W2Zbxd2T7LdAbzy-mF73QQnVY_JFKNtJZzYsoLA7xKGutFSPKNviK3l6BQ8A84v6bpSyklG3SG0rI_W0MixeFbnqo5Hal-o-V0Dn9ZZpef6hQkNfjKMIZYx0vfO5B1njflJQGVCha5kSPN9tgFDuxFPvl85wQumznh8htgvZ5Xg?purpose=inline)
+
+**Adobe InDesign**
+
+Data Merge for repeated service-card layouts.
+
+[5 Ways global organizations are supercharging growth with Canva](https://images.openai.com/static-rsc-4/KeHL6emT_0uSgzG2T0h6SMhf_s0Tq9bzDmpdcIoeEQv-beYv0jHTClXmd2He4FP5lntOtqpz35D2-z_k1LeQTNOhe4q9pUsyrR7pcOu-0g6JMH9b8h_GRk2D3IxaYNYCTbyH-3PjKrXW5Ub-FopqgHZt5t8_fbsqqCzh7fit6wE?purpose=inline)
+
+**Canva**
+
+Bulk Create for template-based card production.
+
+My recommendation is to make the CSV compatible with Photoshop and InDesign workflows, with InDesign Data Merge being particularly useful for producing multiple cards on print sheets.
+
+The plugin should not need to know anything about the graphic-design software.
+
+It simply provides a clean, structured data source.
+
+## **8.4 QR code support**
+
+I would introduce optional QR-code support.
+
+Each QR code should contain either:
+
+- The child coupon code itself; or
+- A configurable validation URL containing the child code.
+
+For example:
+
+`https://buzzjuice.net/validate/A1B2-1234567`
+
+The second approach is particularly useful because it allows someone to scan a physical service card and verify whether the code exists and whether it is still valid.
+
+However, the validation endpoint must never expose customer information or internal redemption details.
+
+A public verification response should be limited to something like:
+
+- Valid.
+- Already redeemed.
+- Expired.
+- Disabled.
+- Invalid code.
+
+This could eventually become a separate service-card verification facility for Koware.
+
+# **9. Proposed administration interface**
+
+I recommend keeping the initial interface within the existing WooCommerce coupon editing screen.
+
+The administrator should not have to visit a completely separate plugin page to manage individual coupon batches.
+
+The following is the proposed interface structure.
+
+**Service Card & Child Codes**
+
+Enabled
+
+**Parent coupon**
+
+# **A1B2**
+
+WooCommerce coupon ID: 1234
+
+**Generation settings**
+
+Number of codes
+
+1,000
+
+Code length
+
+7
+
+Arrangement
+
+Suffix
+
+Maximum uses
+
+1
+
+**Code statistics**
+
+# **1,000**
+
+Generated
+
+# **825**
+
+Available
+
+# **150**
+
+Redeemed
+
+# **25**
+
+Disabled
+
+**Actions**
+
+Generate additional batch
+
+Export CSV
+
+View codes
+
+Redemption history
+
+Illustrative interface specification, not a live plugin interface.
+
+### **Additional administration features**
+
+I recommend a searchable child-code listing with:
+
+- Search by child code.
+- Filter by status.
+- Filter by batch.
+- Filter by parent coupon.
+- View redemption history.
+- View associated order.
+- View customer account where authorised.
+- Disable an individual code.
+- Bulk-disable selected codes.
+- Export selected codes.
+
+A separate WooCommerce submenu could eventually provide an overview across all parent coupons, but I would not make that a prerequisite for the first release.
+
+# **10. Single-file MU plugin implementation**
+
+Your single-file requirement is entirely reasonable for the initial development.
+
+Suggested filename:
+
+`bzj-iapd-woocommerce-child-coupons.php`
+
+Suggested installation path:
+
+```plaintext
+wp-content/
+└── mu-plugins/
+    └── bzj-iapd-woocommerce-child-coupons.php
+```
+
+The plugin should contain all its initial functionality in that one file.
+
+I would organise its internal implementation into logical sections:
+
+| Section | Responsibility                                 |
+| ------- | ---------------------------------------------- |
+| 01      | Plugin header, constants and dependency checks |
+| 02      | Shared database helper loading                 |
+| 03      | IAPD connection and schema management          |
+| 04      | Parent coupon administration fields            |
+| 05      | Parent coupon configuration saving             |
+| 06      | Child-code generation                          |
+| 07      | Child-code lookup and validation               |
+| 08      | Virtual coupon creation                        |
+| 09      | Redemption and reservation management          |
+| 10      | WooCommerce order lifecycle integration        |
+| 11      | MyCred integration                             |
+| 12      | CSV export                                     |
+| 13      | Admin code management interface                |
+| 14      | Security, logging and maintenance routines     |
+
+This organisation provides a clean development structure without requiring multiple PHP files.
+
+## **10.1 Database initialisation**
+
+The plugin should create its custom tables in `koware_iapd`.
+
+Because the database connection is provided through `mysqli`, I recommend using explicit, versioned SQL schema creation and migrations rather than assuming WordPress's `dbDelta()` will operate on the external IAPD connection.
+
+Schema upgrades should be version-controlled.
+
+## **10.2 Security**
+
+The following should be mandatory:
+
+- WordPress capability checks.
+- Nonce verification.
+- Prepared SQL statements.
+- Output escaping.
+- Input sanitisation.
+- Secure random generation.
+- Restricted CSV export.
+- Protected administrative actions.
+- No publicly accessible database credentials.
+- No direct database access from the frontend.
+- No destructive automatic cleanup of historical redemption data.
+
+I would also add a dedicated audit trail for administrator actions, particularly code generation, disabling, exporting and changes to MyCred settings.
+
+## **10.3 Dependency handling**
+
+The plugin should detect whether:
+
+- WordPress is available.
+- WooCommerce is active.
+- The IAPD helper is accessible.
+- The IAPD database is available.
+- MyCred is active.
+
+If WooCommerce is unavailable, the plugin should not attempt to execute coupon functionality.
+
+If MyCred is unavailable, only the optional points functionality should be disabled.
+
+If IAPD is unavailable, the plugin should fail safely and must not silently accept child codes without their database validation.
+
+# **11. Important additional features I recommend**
+
+There are several improvements worth incorporating into the original proposal.
+
+| Feature                        | Priority               | Reason                                            |
+| ------------------------------ | ---------------------- | ------------------------------------------------- |
+| Multiple generation batches    | Essential              | Supports ongoing production.                      |
+| Individual code disabling      | Essential              | Allows compromised cards to be blocked.           |
+| Redemption history             | Essential              | Provides accountability.                          |
+| Parent usage synchronisation   | Essential              | Preserves WooCommerce coupon restrictions.        |
+| Redemption reservations        | Essential              | Prevents concurrent use.                          |
+| MyCred transaction idempotency | Essential when enabled | Prevents duplicate point adjustments.             |
+| CSV export filters             | High                   | Improves card production.                         |
+| QR verification                | High                   | Enables physical card validation.                 |
+| Bulk code management           | High                   | Simplifies administration.                        |
+| Batch-level reporting          | High                   | Supports distribution tracking.                   |
+| Customer redemption history    | Medium                 | Improves customer support.                        |
+| API integration                | Future                 | Allows external Koware systems to validate codes. |
+
+## **11.1 Code revocation**
+
+Suppose 500 cards have been printed and distributed, but 20 are reported stolen.
+
+An administrator should be able to disable those 20 codes without affecting the other 480 or the parent coupon.
+
+The affected codes should remain in IAPD with a disabled status and an audit record.
+
+## **11.2 Distribution tracking**
+
+I would also consider adding optional distribution metadata to each generation batch:
+
+- Campaign name.
+- Organisation.
+- Distributor.
+- Distribution location.
+- Quantity allocated.
+- Distribution date.
+
+This is not necessary for the first implementation, but the database structure should accommodate it.
+
+It would be valuable when distributing service cards through different Koware partners.
+
+## **11.3 Redemption verification API**
+
+Eventually, another Koware platform could ask:
+
+"Is this service card valid?"
+
+The IAPD system could return a controlled response without requiring the external platform to access WooCommerce's internal database.
+
+That creates a potential shared service-card verification system across Koware platforms.
+
+# **12. Recommended development and testing stages**
+
+I would not implement every feature simultaneously. The system should be built in controlled stages.
+
+1. **Stage 1 — Foundation and database**
+   - Single-file MU plugin.
+   - Dependency detection.
+   - Shared `db_helpers.php` integration.
+   - IAPD table creation.
+   - Schema versioning.
+   - Parent coupon configuration interface.
+
+   Foundation
+2. **Stage 2 — Generation and management**
+   - Suffix, prefix and independent formats.
+   - Configurable code length.
+   - Configurable child usage limit.
+   - Collision detection.
+   - Multiple generation batches.
+   - Individual and bulk code management.
+
+   Code generation
+3. **Stage 3 — WooCommerce integration**
+   - Virtual child coupon resolution.
+   - Parent coupon property inheritance.
+   - Native parent usage synchronisation.
+   - Child redemption limits.
+   - Order reservation.
+   - Redemption history.
+   - Failed-order release.
+
+   Checkout integration
+4. **Stage 4 — MyCred integration**
+   - Dynamic point-type selection.
+   - Credit and debit operations.
+   - Transaction logging.
+   - Duplicate transaction prevention.
+   - Failure handling and retries.
+
+   Optional integration
+5. **Stage 5 — Export and service-card production**
+   - CSV generation.
+   - Batch-specific exports.
+   - Unused-code exports.
+   - Serial numbers.
+   - QR payloads.
+   - Print-production compatibility.
+
+   Distribution
+6. **Stage 6 — Testing and controlled deployment**
+   - WooCommerce compatibility tests.
+   - MyCred compatibility tests.
+   - Simultaneous redemption tests.
+   - Duplicate-code tests.
+   - Payment failure and cancellation tests.
+   - Refund and reversal tests.
+   - Database failure tests.
+   - Production deployment approval.
+
+   Release gate
+
+## **12.1 Minimum acceptance tests**
+
+Before production deployment, I would require these tests to pass:
+
+| Test                         | Expected result                     |
+| ---------------------------- | ----------------------------------- |
+| Generate 1,000 child codes   | Exactly 1,000 unique codes          |
+| Generate another batch       | No previously issued codes reused   |
+| Apply valid child code       | Parent discount applied             |
+| Apply invalid code           | Rejected                            |
+| Redeem one-use code again    | Rejected                            |
+| Redeem multi-use code        | Accepted up to configured limit     |
+| Edit parent discount         | All children inherit new discount   |
+| Disable individual child     | That child is rejected              |
+| Parent usage limit reached   | All associated codes rejected       |
+| Two simultaneous redemptions | No overselling of a one-use code    |
+| Payment failure              | Reservation released                |
+| Repeat order hook            | No duplicate redemption             |
+| MyCred credit                | Correct account credited once       |
+| MyCred debit                 | Correct account debited once        |
+| Export CSV                   | Correct codes and batch information |
+
+Refund handling should also be tested to ensure that the system doesn't accidentally make a previously issued physical card reusable.
+
+# **13. Final architectural recommendations**
+
+There are three decisions I consider particularly important.
+
+**1. Do not create a separate WooCommerce coupon post for every child code.**
+
+Use virtual coupon resolution and an IAPD redemption layer. This keeps the original WooCommerce coupon authoritative and avoids maintaining thousands of duplicated coupon configurations.
+
+**2. Do not store the complete child-code inventory in a single database field.**
+
+Use individual records, unique indexes, transactional reservations and a separate redemption history. This is more reliable and will scale much better.
+
+**3. Do not award or deduct MyCred points at coupon application time.**
+
+Execute the points adjustment only after the relevant order payment event, with transaction idempotency and proper failure handling.
+
+There is one further consideration: because the child coupon is virtual, we must explicitly account for parent coupon usage, per-user restrictions, order coupon reporting and refund lifecycle behaviour. These must be implemented and tested rather than assumed to work automatically.
+
+# **14. Proposed final specification**
+
+# **BZJ IAPD WooCommerce Child Coupons**
+
+Proposed initial development specification · Version 1.0
+
+| Attribute            | Specification                                   |
+| -------------------- | ----------------------------------------------- |
+| Plugin type          | WordPress MU plugin                             |
+| Initial files        | One PHP file                                    |
+| Integration          | WooCommerce                                     |
+| Optional integration | MyCred                                          |
+| Database             | `koware_iapd`                                   |
+| Connection           | Shared `db_helpers.php`                         |
+| Storage              | Dedicated relational tables                     |
+| Default format       | Suffix                                          |
+| Default length       | 7 characters                                    |
+| Default child uses   | 1                                               |
+| Generation           | Multiple batches                                |
+| Export               | CSV                                             |
+| Redemption           | Parent-inherited coupon rules                   |
+| Accounting           | IAPD redemption ledger                          |
+| Points               | Optional MyCred credit/debit                    |
+| Security             | Unique constraints, transactions and audit logs |
+
+**Primary objective**
+
+A complete service-card coupon lifecycle, from parent coupon creation to unique physical card production and independently tracked redemption.
+
+## **15. Decisions before implementation**
+
+I have made recommendations for the architecture and default behaviour. There are a few business rules that I would rather confirm than silently impose.
+
+**1. Should the parent coupon's overall usage limit apply to all child codes collectively?**
+
+Yes — parent and all children share the same aggregate usage limit. (Recommended)
+
+No — child codes have independent limits.
+
+**2. When should MyCred points be adjusted?**
+
+After successful payment. (Recommended)
+
+Only when the order is completed.
+
+**3. Which export formats should the initial release support?**
+
+CSV and Excel-compatible CSV with print fields. (Recommended)
+
+Standard CSV only.
+
+CSV plus a separate QR-code data export.
+
+**4. Should independent child codes be supported even if they do not contain the parent coupon code?**
+
+Yes — support all three formats. (Recommended)
+
+No — require the parent code in every child code.
+
+**5. What should happen to a redeemed code when its order is refunded?**
+
+Keep the code redeemed permanently. (Recommended for physical cards)
+
+Restore its usage allowance after a full refund.
+
+Require an administrator to decide individually.
+
+Confirm decisions and proceed
+
+**My overall recommendation:** Build this as a reusable Koware service-card infrastructure component, with WooCommerce acting as the discount engine and IAPD acting as the authoritative service-card inventory and redemption system.
+
+That gives us a solid initial plugin while leaving room for future integration with Buzzjuice, other Koware platforms, external distributors and independent service-card verification systems.
+
+<<STOP CHATGPT-1>>
+
+<<START CHATGPT-2>>
+
+NULL
+
+<<STOP CHATGPT-2>>
+
+<<START GITHUB-1>>
+
+NULL
+
+<<STOP GITHUB-1>>
+
+<<START CLAUDE-1>>
+
+NULL
+
+<<STOP CLAUDE-1>>
+
+<<START JULES-1>>
+
+NULL
+
+<<STOP JULES-1>>
+
+<<START PERPLEXITY-1>>
+
+NULL
+
+<<STOP PERPLEXITY-1>>
+
+<<START ANTIGRAVITY-1>>
+
+NULL
+
+<<STOP ANTIGRAVITY-1>>
+
+<<START KIROCREW-1>>
+
+NULL
+
+<<STOP KIROCREW-1>>
+
+<<START OTHER-1>>
+
+NULL
+
+<<STOP OTHER-1>>
