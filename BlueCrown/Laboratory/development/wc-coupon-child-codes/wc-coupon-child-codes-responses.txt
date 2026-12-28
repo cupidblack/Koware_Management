@@ -16630,9 +16630,748 @@ CCC_Child_Codes::init();
 
 <<START PERPLEXITY-3>>
 
-NULL
+I couldn't read the GitHub resources or the earlier platform responses. Both fetches failed (the raw responses file and `shared/db_helpers.php`), and I had no access to the WooCommerce, myCred or RafflePress source. The code below is built on WooCommerce's public hooks and has not been run against your site. Treat it as a first build to test on staging.
+
+The main plugin is one file with no myCred or RafflePress code. I did not guess the contents of `db_helpers.php`. The connection code (`BZJ_CC::credentials()`) is a documented fallback chain, and I list below what to adjust once I can see that file.
+
+## Design decisions
+
+- **One row per code, not one row per coupon holding every code.** A text field holding 10,000 or more codes has to be rewritten and scanned on every check. Two shoppers redeeming at once can also overwrite each other. A table with a unique index on `code` gives instant lookups and works at millions of rows. Redeeming is a single atomic `UPDATE … WHERE uses_count < uses_allowed`, so a code can't be double-spent.
+- **The parent coupon still has one settings row.** Per-code attributes live in a JSON `attrs` column on each code's row. Redemptions go in a separate log table, which gives you the "used codes" history without a growing text field.
+- **Child codes are virtual WooCommerce coupons.** A child code resolves through `woocommerce_get_shop_coupon_data` into a copy of the parent's settings. Nothing is duplicated, and discounts behave exactly as the parent does.
+- **The parent code is blocked** once child codes exist (proposal #13).
+- **A use is consumed when the order is created.** It is released if the order is cancelled, fails or is refunded, and re-consumed if the order is retried.
+- **The default code alphabet is unambiguous letters and digits.** Seven digits alone would make 10,000 codes guessable (about 0.1% per try), so I made numeric an option. Redeem and gate forms are rate-limited.
+- **The main plugin includes the redemption shortcode `[bzj_cc_redeem]` and page gating.** Proposal items 12, 14 and 15 need them, and neither depends on myCred or RafflePress. Addons plug in through hooks.
+
+## Addon contract
+
+Name addons `bzj-wc_coupons-child_codes-addon_{name}.php`. WordPress loads all mu-plugins in alphabetical order, and `-addon_` sorts before `.php`. So addons load before the main file and must hook `bzj_cc_loaded` instead of calling the class directly.
+
+- `bzj_cc_loaded` (action) fires after the main plugin boots.
+- `bzj_cc_admin_tabs` (filter) takes `$tabs` and `$coupon_id`. Add `'slug' => ['label' => '', 'callback' => callable]`.
+- `bzj_cc_save_coupon` (action) takes `$coupon_id`, `$parent_row` and `$coupon`.
+- `bzj_cc_redeem_results` (filter) takes `$results`, `$row`, `$parent`, `$user_id`. Addons append results and call `BZJ_CC::consume()`.
+- `BZJ_CC::find_code()`, `parent()`, `check()`, `consume()` and `db()` are the public API.
+- `bzj_cc_db` and `bzj_cc_db_credentials` (filters) override the database connection.
+
+## `bzj-wc_coupons-child_codes.php`
+
+```php
+<?php
+/**
+ * Plugin Name: BZJ WC Coupons - Child Codes (MU)
+ * Description: Generates unique child codes for WooCommerce coupons, stored in koware_iapd. Redemption shortcode, page gating, CSV/TXT export, addon API.
+ * Version: 1.0.0
+ * Author: Buzzjuice
+ */
+defined('ABSPATH') || exit;
+if (class_exists('BZJ_CC')) { return; }
+
+final class BZJ_CC {
+
+    const VERSION  = '1.0.0';
+    const SCHEMA   = '1';
+    const DB_NAME  = 'koware_iapd';
+    const NONCE    = 'bzj_cc_admin';
+    const MENU_PARENT = 'buzzjuice';
+    const T_PARENTS = 'bzj_cc_parents';
+    const T_CODES   = 'bzj_cc_codes';
+    const T_LOG     = 'bzj_cc_redemptions';
+
+    private static $db = null;
+    private static $db_tried = false;
+    private static $parents = array();
+    private static $codes = array();
+    private static $has_codes = array();
+
+    /* ------------------------------------------------------------------ boot */
+
+    public static function init() {
+        add_action('plugins_loaded', array(__CLASS__, 'boot'), 20);
+    }
+
+    public static function boot() {
+        if (!class_exists('WooCommerce')) { return; }
+
+        add_action('init', array(__CLASS__, 'maybe_install'), 5);
+
+        // WooCommerce core integration.
+        add_filter('woocommerce_get_shop_coupon_data', array(__CLASS__, 'virtual_coupon'), 10, 3);
+        add_filter('woocommerce_coupon_is_valid', array(__CLASS__, 'validate_coupon'), 10, 3);
+        add_action('woocommerce_checkout_order_processed', array(__CLASS__, 'on_order_created'), 20, 1);
+        add_action('woocommerce_store_api_checkout_order_processed', array(__CLASS__, 'on_order_object'), 20, 1);
+        add_action('woocommerce_order_status_changed', array(__CLASS__, 'on_status_changed'), 20, 3);
+        add_action('before_delete_post', array(__CLASS__, 'on_delete_post'));
+
+        // Coupon editor.
+        add_filter('woocommerce_coupon_data_tabs', array(__CLASS__, 'coupon_tab'));
+        add_action('woocommerce_coupon_data_panels', array(__CLASS__, 'coupon_panel'), 10, 1);
+        add_action('woocommerce_coupon_options_save', array(__CLASS__, 'save_coupon'), 20, 2);
+        add_action('admin_notices', array(__CLASS__, 'admin_notices'));
+        add_action('admin_print_footer_scripts', array(__CLASS__, 'admin_js'));
+        add_action('admin_print_styles', array(__CLASS__, 'admin_css'));
+
+        // Admin AJAX / export.
+        add_action('wp_ajax_bzj_cc_list', array(__CLASS__, 'ajax_list'));
+        add_action('wp_ajax_bzj_cc_op', array(__CLASS__, 'ajax_op'));
+        add_action('admin_post_bzj_cc_export', array(__CLASS__, 'export'));
+
+        // Dashboard page.
+        add_action('admin_menu', array(__CLASS__, 'admin_menu'), 99);
+        add_action('admin_post_bzj_cc_save_settings', array(__CLASS__, 'save_settings'));
+
+        // Front end.
+        add_shortcode('bzj_cc_redeem', array(__CLASS__, 'sc_redeem'));
+        add_action('admin_post_bzj_cc_redeem', array(__CLASS__, 'handle_redeem'));
+        add_action('admin_post_nopriv_bzj_cc_redeem', array(__CLASS__, 'handle_redeem'));
+        add_action('admin_post_bzj_cc_apply', array(__CLASS__, 'handle_apply'));
+        add_action('admin_post_nopriv_bzj_cc_apply', array(__CLASS__, 'handle_apply'));
+        add_action('admin_post_bzj_cc_gate', array(__CLASS__, 'handle_gate'));
+        add_action('admin_post_nopriv_bzj_cc_gate', array(__CLASS__, 'handle_gate'));
+        add_filter('the_content', array(__CLASS__, 'gate_content'), 1);
+        add_action('template_redirect', array(__CLASS__, 'gate_nocache'), 1);
+        add_filter('bzj_cc_redeem_results', array(__CLASS__, 'core_results'), 10, 4);
+
+        do_action('bzj_cc_loaded');
+    }
+
+    /* -------------------------------------------------------------- database */
+
+    public static function credentials() {
+        $c = apply_filters('bzj_cc_db_credentials', null);
+        if (is_array($c) && !empty($c['user'])) {
+            return wp_parse_args($c, array('host' => DB_HOST, 'pass' => '', 'name' => self::DB_NAME));
+        }
+        $candidates = array(
+            rtrim(ABSPATH, '/') . '/shared/db_helpers.php',
+            dirname(rtrim(ABSPATH, '/')) . '/shared/db_helpers.php',
+        );
+        foreach ($candidates as $file) {
+            if (is_readable($file)) {
+                ob_start();
+                include_once $file;
+                ob_end_clean();
+                break;
+            }
+        }
+        $map = array(
+            'host' => array('IAPD_DB_HOST', 'KOWARE_DB_HOST', 'DB_HOST_IAPD', 'BZJ_DB_HOST'),
+            'user' => array('IAPD_DB_USER', 'KOWARE_DB_USER', 'DB_USER_IAPD', 'BZJ_DB_USER'),
+            'pass' => array('IAPD_DB_PASS', 'IAPD_DB_PASSWORD', 'KOWARE_DB_PASS', 'DB_PASS_IAPD', 'BZJ_DB_PASS'),
+        );
+        $out = array('host' => DB_HOST, 'user' => DB_USER, 'pass' => DB_PASSWORD, 'name' => self::DB_NAME);
+        foreach ($map as $key => $names) {
+            foreach ($names as $n) {
+                if (defined($n)) { $out[$key] = constant($n); break; }
+            }
+        }
+        return $out;
+    }
+
+    public static function db() {
+        if (self::$db_tried) { return self::$db; }
+        self::$db_tried = true;
+        $db = apply_filters('bzj_cc_db', null);
+        if (!($db instanceof wpdb)) {
+            $c = self::credentials();
+            try {
+                $db = new wpdb($c['user'], $c['pass'], $c['name'], $c['host']);
+            } catch (Throwable $e) {
+                $db = null;
+            }
+        }
+        if ($db instanceof wpdb && !empty($db->dbh) && $db->ready) {
+            $db->hide_errors();
+            $db->suppress_errors(true);
+            self::$db = $db;
+        } else {
+            self::$db = null;
+        }
+        return self::$db;
+    }
+
+    public static function maybe_install() {
+        if (get_option('bzj_cc_schema') === self::SCHEMA) { return; }
+        $db = self::db();
+        if (!$db) { set_transient('bzj_cc_notice', array('error', 'Child Codes: could not connect to the koware_iapd database.'), 300); return; }
+        $cs = 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci';
+        $sql = array();
+        $sql[] = "CREATE TABLE IF NOT EXISTS `" . self::T_PARENTS . "` (
+            coupon_id BIGINT UNSIGNED NOT NULL,
+            enabled TINYINT(1) NOT NULL DEFAULT 0,
+            position VARCHAR(12) NOT NULL DEFAULT 'suffix',
+            sep VARCHAR(8) NOT NULL DEFAULT '-',
+            code_length TINYINT UNSIGNED NOT NULL DEFAULT 7,
+            charset_key VARCHAR(20) NOT NULL DEFAULT 'alnum',
+            default_uses INT UNSIGNED NOT NULL DEFAULT 1,
+            allow_checkout TINYINT(1) NOT NULL DEFAULT 1,
+            allow_redeem TINYINT(1) NOT NULL DEFAULT 1,
+            gate_ids TEXT NULL,
+            gate_message TEXT NULL,
+            gate_consumes TINYINT(1) NOT NULL DEFAULT 1,
+            settings LONGTEXT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (coupon_id)
+        ) $cs";
+        $sql[] = "CREATE TABLE IF NOT EXISTS `" . self::T_CODES . "` (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            coupon_id BIGINT UNSIGNED NOT NULL,
+            code VARCHAR(191) NOT NULL,
+            batch_id VARCHAR(32) NOT NULL DEFAULT '',
+            uses_allowed INT UNSIGNED NOT NULL DEFAULT 1,
+            uses_count INT UNSIGNED NOT NULL DEFAULT 0,
+            status TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            attrs LONGTEXT NULL,
+            created_at DATETIME NOT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY code (code),
+            KEY coupon_status (coupon_id, status),
+            KEY coupon_batch (coupon_id, batch_id),
+            KEY coupon_uses (coupon_id, uses_count)
+        ) $cs";
+        $sql[] = "CREATE TABLE IF NOT EXISTS `" . self::T_LOG . "` (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            code_id BIGINT UNSIGNED NOT NULL,
+            coupon_id BIGINT UNSIGNED NOT NULL,
+            code VARCHAR(191) NOT NULL,
+            user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            order_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            context VARCHAR(32) NOT NULL DEFAULT '',
+            ip VARCHAR(45) NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL,
+            PRIMARY KEY (id),
+            KEY code_id (code_id),
+            KEY coupon_id (coupon_id),
+            KEY order_id (order_id),
+            KEY user_id (user_id)
+        ) $cs";
+        foreach ($sql as $q) {
+            if ($db->query($q) === false) {
+                set_transient('bzj_cc_notice', array('error', 'Child Codes: table creation failed: ' . esc_html($db->last_error)), 300);
+                return;
+            }
+        }
+        update_option('bzj_cc_schema', self::SCHEMA, false);
+    }
+
+    /* --------------------------------------------------------------- helpers */
+
+    public static function opt($key, $default = '') {
+        $o = get_option('bzj_cc_options', array());
+        return isset($o[$key]) ? $o[$key] : $default;
+    }
+
+    public static function norm($code) {
+        return strtoupper(trim(wp_strip_all_tags((string) $code)));
+    }
+
+    public static function parent_defaults() {
+        return array(
+            'enabled' => 0, 'position' => 'suffix', 'sep' => '-', 'code_length' => 7,
+            'charset_key' => 'alnum', 'default_uses' => 1, 'allow_checkout' => 1,
+            'allow_redeem' => 1, 'gate_ids' => '', 'gate_message' => '', 'gate_consumes' => 1,
+        );
+    }
+
+    public static function parent($coupon_id) {
+        $coupon_id = absint($coupon_id);
+        if (!$coupon_id) { return false; }
+        if (array_key_exists($coupon_id, self::$parents)) { return self::$parents[$coupon_id]; }
+        $db = self::db();
+        $row = false;
+        if ($db) {
+            $row = $db->get_row($db->prepare('SELECT * FROM ' . self::T_PARENTS . ' WHERE coupon_id = %d', $coupon_id), ARRAY_A);
+            if (!$row) { $row = false; }
+        }
+        self::$parents[$coupon_id] = $row;
+        return $row;
+    }
+
+    public static function has_codes($coupon_id) {
+        $coupon_id = absint($coupon_id);
+        if (isset(self::$has_codes[$coupon_id])) { return self::$has_codes[$coupon_id]; }
+        $db = self::db();
+        $r = false;
+        if ($db) {
+            $r = (bool) $db->get_var($db->prepare('SELECT 1 FROM ' . self::T_CODES . ' WHERE coupon_id = %d LIMIT 1', $coupon_id));
+        }
+        self::$has_codes[$coupon_id] = $r;
+        return $r;
+    }
+
+    public static function find_code($raw) {
+        $code = self::norm($raw);
+        if ($code === '' || strlen($code) > 191) { return false; }
+        if (array_key_exists($code, self::$codes)) { return self::$codes[$code]; }
+        $db = self::db();
+        $row = false;
+        if ($db) {
+            $row = $db->get_row($db->prepare('SELECT * FROM ' . self::T_CODES . ' WHERE code = %s LIMIT 1', $code), ARRAY_A);
+            if (!$row) { $row = false; }
+        }
+        self::$codes[$code] = $row;
+        return $row;
+    }
+
+    private static function flush_cache() {
+        self::$parents = array();
+        self::$codes = array();
+        self::$has_codes = array();
+    }
+
+    private static function client_ip() {
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
+        return substr((string) apply_filters('bzj_cc_client_ip', $ip), 0, 45);
+    }
+
+    public static function msg($code) {
+        $m = array(
+            'invalid'     => __('That code is not valid.', 'bzj-cc'),
+            'disabled'    => __('That code has been disabled.', 'bzj-cc'),
+            'used'        => __('That code has already been used.', 'bzj-cc'),
+            'inactive'    => __('That code is not currently active.', 'bzj-cc'),
+            'expired'     => __('That code has expired.', 'bzj-cc'),
+            'not_allowed' => __('That code cannot be used here.', 'bzj-cc'),
+            'throttled'   => __('Too many attempts. Please wait a few minutes and try again.', 'bzj-cc'),
+            'nonce'       => __('Your session expired. Please try again.', 'bzj-cc'),
+            'db'          => __('The service is temporarily unavailable.', 'bzj-cc'),
+        );
+        return isset($m[$code]) ? $m[$code] : $m['invalid'];
+    }
+
+    private static function throttled($bucket) {
+        $key = 'bzj_cc_rl_' . md5($bucket . '|' . self::client_ip() . '|' . get_current_user_id());
+        return (int) get_transient($key) >= 10;
+    }
+
+    private static function throttle_hit($bucket) {
+        $key = 'bzj_cc_rl_' . md5($bucket . '|' . self::client_ip() . '|' . get_current_user_id());
+        set_transient($key, (int) get_transient($key) + 1, 15 * MINUTE_IN_SECONDS);
+    }
+
+    /**
+     * Validate a child code row for a context: checkout | redeem | gate.
+     * @return true|WP_Error
+     */
+    public static function check($row, $context = 'checkout') {
+        if (!$row) { return new WP_Error('invalid', self::msg('invalid')); }
+        if ((int) $row['status'] !== 0) { return new WP_Error('disabled', self::msg('disabled')); }
+        if ((int) $row['uses_allowed'] > 0 && (int) $row['uses_count'] >= (int) $row['uses_allowed']) {
+            return new WP_Error('used', self::msg('used'));
+        }
+        $p = self::parent($row['coupon_id']);
+        if (!$p || !(int) $p['enabled']) { return new WP_Error('inactive', self::msg('inactive')); }
+        if (get_post_status((int) $row['coupon_id']) !== 'publish') { return new WP_Error('inactive', self::msg('inactive')); }
+        $parent_coupon = new WC_Coupon((int) $row['coupon_id']);
+        $exp = $parent_coupon->get_date_expires();
+        if ($exp && time() > $exp->getTimestamp()) { return new WP_Error('expired', self::msg('expired')); }
+        if ($context === 'checkout' && !(int) $p['allow_checkout']) { return new WP_Error('not_allowed', self::msg('not_allowed')); }
+        if (($context === 'redeem' || $context === 'gate') && !(int) $p['allow_redeem']) { return new WP_Error('not_allowed', self::msg('not_allowed')); }
+        return apply_filters('bzj_cc_check', true, $row, $context);
+    }
+
+    /** Atomically consume one use. */
+    public static function consume($row, $context = 'checkout', $user_id = 0, $order_id = 0) {
+        $db = self::db();
+        if (!$db || !$row) { return false; }
+        $n = $db->query($db->prepare(
+            'UPDATE ' . self::T_CODES . ' SET uses_count = uses_count + 1 WHERE id = %d AND status = 0 AND (uses_allowed = 0 OR uses_count < uses_allowed)',
+            (int) $row['id']
+        ));
+        if (!$n) { return false; }
+        $db->insert(self::T_LOG, array(
+            'code_id' => (int) $row['id'], 'coupon_id' => (int) $row['coupon_id'], 'code' => $row['code'],
+            'user_id' => (int) $user_id, 'order_id' => (int) $order_id, 'context' => substr($context, 0, 32),
+            'ip' => self::client_ip(), 'created_at' => current_time('mysql', true),
+        ), array('%d', '%d', '%s', '%d', '%d', '%s', '%s', '%s'));
+        self::flush_cache();
+        do_action('bzj_cc_consumed', $row, $context, $user_id, $order_id);
+        return true;
+    }
+
+    /** Release a use previously consumed by an order. */
+    public static function release($code_id, $order_id) {
+        $db = self::db();
+        if (!$db) { return false; }
+        $log = $db->get_var($db->prepare('SELECT id FROM ' . self::T_LOG . ' WHERE code_id = %d AND order_id = %d ORDER BY id DESC LIMIT 1', $code_id, $order_id));
+        if (!$log) { return false; }
+        $db->delete(self::T_LOG, array('id' => (int) $log), array('%d'));
+        $db->query($db->prepare('UPDATE ' . self::T_CODES . ' SET uses_count = GREATEST(uses_count - 1, 0) WHERE id = %d', $code_id));
+        self::flush_cache();
+        do_action('bzj_cc_released', $code_id, $order_id);
+        return true;
+    }
+
+    /* ------------------------------------------------- WooCommerce coupons */
+
+    public static function virtual_coupon($data, $code, $coupon) {
+        if ($data || !is_string($code) || $code === '') { return $data; }
+        $row = self::find_code($code);
+        if (!$row) { return $data; }
+        $p = new WC_Coupon((int) $row['coupon_id']);
+        if (!$p->get_id()) { return $data; }
+        $exp = $p->get_date_expires();
+        return array(
+            'discount_type'              => $p->get_discount_type(),
+            'amount'                     => $p->get_amount(),
+            'description'                => $p->get_description(),
+            'date_expires'               => $exp ? $exp->getTimestamp() : null,
+            'individual_use'             => $p->get_individual_use(),
+            'product_ids'                => $p->get_product_ids(),
+            'excluded_product_ids'       => $p->get_excluded_product_ids(),
+            'usage_limit'                => 0,
+            'usage_limit_per_user'       => 0,
+            'limit_usage_to_x_items'     => $p->get_limit_usage_to_x_items(),
+            'free_shipping'              => $p->get_free_shipping(),
+            'product_categories'         => $p->get_product_categories(),
+            'excluded_product_categories'=> $p->get_excluded_product_categories(),
+            'exclude_sale_items'         => $p->get_exclude_sale_items(),
+            'minimum_amount'             => $p->get_minimum_amount(),
+            'maximum_amount'             => $p->get_maximum_amount(),
+            'email_restrictions'         => $p->get_email_restrictions(),
+        );
+    }
+
+    public static function validate_coupon($valid, $coupon, $discounts = null) {
+        if (!$valid) { return $valid; }
+        if ($coupon->get_virtual() && !$coupon->get_id()) {
+            $row = self::find_code($coupon->get_code());
+            if ($row) {
+                $r = self::check($row, 'checkout');
+                if (is_wp_error($r)) { throw new Exception($r->get_error_message(), 100); }
+            }
+            return $valid;
+        }
+        $id = (int) $coupon->get_id();
+        if ($id) {
+            $p = self::parent($id);
+            if ($p && (int) $p['enabled'] && self::has_codes($id)) {
+                throw new Exception(__('This coupon cannot be used directly. Please enter one of your unique codes.', 'bzj-cc'), 100);
+            }
+        }
+        return $valid;
+    }
+
+    public static function on_order_created($order_id) {
+        $order = wc_get_order($order_id);
+        if ($order) { self::order_consume($order); }
+    }
+
+    public static function on_order_object($order) {
+        if ($order instanceof WC_Order) { self::order_consume($order); }
+    }
+
+    private static function order_consume($order) {
+        $done = json_decode((string) $order->get_meta('_bzj_cc_consumed'), true);
+        if (!is_array($done)) { $done = array(); }
+        $changed = false;
+        foreach ($order->get_items('coupon') as $item) {
+            $row = self::find_code($item->get_code());
+            if (!$row || in_array((int) $row['id'], $done, true)) { continue; }
+            if (self::consume($row, 'checkout', (int) $order->get_user_id(), (int) $order->get_id())) {
+                $done[] = (int) $row['id'];
+                $changed = true;
+                $order->add_order_note(sprintf(__('Child code %s redeemed.', 'bzj-cc'), $row['code']));
+            } else {
+                $order->add_order_note(sprintf(__('Child code %s could not be consumed (already used or disabled). Review this order.', 'bzj-cc'), $row['code']));
+                $order->update_meta_data('_bzj_cc_conflict', 1);
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $order->update_meta_data('_bzj_cc_consumed', wp_json_encode($done));
+            $order->save();
+        }
+    }
+
+    public static function on_status_changed($order_id, $from, $to) {
+        $order = wc_get_order($order_id);
+        if (!$order) { return; }
+        if (in_array($to, array('cancelled', 'failed', 'refunded'), true)) {
+            $done = json_decode((string) $order->get_meta('_bzj_cc_consumed'), true);
+            if (is_array($done) && $done) {
+                foreach ($done as $cid) { self::release((int) $cid, (int) $order_id); }
+                $order->delete_meta_data('_bzj_cc_consumed');
+                $order->add_order_note(__('Child code uses released.', 'bzj-cc'));
+                $order->save();
+            }
+        } elseif (in_array($to, array('processing', 'on-hold', 'completed'), true)) {
+            self::order_consume($order);
+        }
+    }
+
+    public static function on_delete_post($post_id) {
+        if (get_post_type($post_id) !== 'shop_coupon') { return; }
+        $db = self::db();
+        if (!$db) { return; }
+        $p = self::parent($post_id);
+        if ($p) { self::set_gate_meta($post_id, array(), self::ids_from_csv($p['gate_ids'])); }
+        $db->delete(self::T_CODES, array('coupon_id' => (int) $post_id), array('%d'));
+        $db->delete(self::T_PARENTS, array('coupon_id' => (int) $post_id), array('%d'));
+        self::flush_cache();
+    }
+
+    /* ---------------------------------------------------------- generation */
+
+    public static function charsets() {
+        return array(
+            'alnum'      => array('label' => 'Letters + digits (no look-alikes)', 'chars' => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'),
+            'alnum_full' => array('label' => 'Letters + digits (A-Z, 0-9)', 'chars' => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'),
+            'alpha'      => array('label' => 'Letters only (no look-alikes)', 'chars' => 'ABCDEFGHJKMNPQRSTUVWXYZ'),
+            'numeric'    => array('label' => 'Digits only', 'chars' => '0123456789'),
+        );
+    }
+
+    private static function compose($base, $token, $p) {
+        $sep = (string) $p['sep'];
+        if ($p['position'] === 'prefix') { return $token . $sep . $base; }
+        if ($p['position'] === 'independent') { return $token; }
+        return $base . $sep . $token;
+    }
+
+    public static function example($base, $p) {
+        return self::compose($base, str_repeat('X', (int) $p['code_length']), $p);
+    }
+
+    /**
+     * Generate $qty new codes. @return array{created:int,error:string,batch:string}
+     */
+    public static function generate($coupon_id, $qty, $batch_label = '') {
+        $db = self::db();
+        $out = array('created' => 0, 'error' => '', 'batch' => '');
+        if (!$db) { $out['error'] = self::msg('db'); return $out; }
+        $p = self::parent($coupon_id);
+        if (!$p) { $out['error'] = 'Save the child code settings first.'; return $out; }
+        $qty = max(0, min(100000, (int) $qty));
+        if (!$qty) { return $out; }
+
+        $base = self::norm(wc_format_coupon_code(get_the_title($coupon_id)));
+        if ($base === '' && $p['position'] !== 'independent') { $out['error'] = 'The coupon needs a code before child codes can be generated.'; return $out; }
+        $sets = self::charsets();
+        $chars = isset($sets[$p['charset_key']]) ? $sets[$p['charset_key']]['chars'] : $sets['alnum']['chars'];
+        $len = max(4, min(32, (int) $p['code_length']));
+        $total_len = strlen(self::compose($base, str_repeat('X', $len), $p));
+        if ($total_len > 191) { $out['error'] = 'Resulting codes would be longer than 191 characters.'; return $out; }
+
+        $existing = (int) $db->get_var($db->prepare('SELECT COUNT(*) FROM ' . self::T_CODES . ' WHERE coupon_id = %d', $coupon_id));
+        $space = pow(strlen($chars), $len);
+        if ($space < ($qty + $existing) * 3) {
+            $out['error'] = 'The code length is too short for that many unique codes. Increase the length or use a larger character set.';
+            return $out;
+        }
+
+        $batch = sanitize_key($batch_label);
+        $batch = $batch !== '' ? substr($batch, 0, 32) : gmdate('ymd-His');
+        $out['batch'] = $batch;
+        $uses = (int) $p['default_uses'];
+        $now = current_time('mysql', true);
+        $max = strlen($chars) - 1;
+        $created = 0;
+        $loops = 0;
+
+        global $wpdb;
+        while ($created < $qty && $loops < 200) {
+            $loops++;
+            $need = min(1000, $qty - $created);
+            $cands = array();
+            while (count($cands) < $need) {
+                $t = '';
+                for ($i = 0; $i < $len; $i++) { $t .= $chars[random_int(0, $max)]; }
+                $cands[self::compose($base, $t, $p)] = true;
+            }
+            $cands = array_keys($cands);
+
+            // Avoid collisions with real WooCommerce coupon codes.
+            $ph = implode(',', array_fill(0, count($cands), '%s'));
+            $clash = $wpdb->get_col($wpdb->prepare("SELECT post_title FROM {$wpdb->posts} WHERE post_type = 'shop_coupon' AND post_title IN ($ph)", $cands));
+            if ($clash) {
+                $clash = array_map('strtoupper', $clash);
+                $cands = array_values(array_diff($cands, $clash));
+                if (!$cands) { continue; }
+            }
+
+            $vals = array();
+            $args = array();
+            foreach ($cands as $c) {
+                $vals[] = '(%d,%s,%s,%d,0,0,%s)';
+                array_push($args, (int) $coupon_id, $c, $batch, $uses, $now);
+            }
+            $sql = 'INSERT IGNORE INTO ' . self::T_CODES . ' (coupon_id, code, batch_id, uses_allowed, uses_count, status, created_at) VALUES ' . implode(',', $vals);
+            $n = $db->query($db->prepare($sql, $args));
+            if ($n === false) { $out['error'] = 'Database error: ' . $db->last_error; break; }
+            $created += (int) $n;
+        }
+        $out['created'] = $created;
+        if (!$out['error'] && $created < $qty) { $out['error'] = sprintf('Only %d of %d codes could be generated.', $created, $qty); }
+        self::flush_cache();
+        do_action('bzj_cc_generated', $coupon_id, $created, $batch);
+        return $out;
+    }
+
+    /* -------------------------------------------------------- coupon editor */
+
+    public static function coupon_tab($tabs) {
+        $tabs['bzj_child_codes'] = array(
+            'label'  => __('Child Codes', 'bzj-cc'),
+            'target' => 'bzj_cc_panel',
+            'class'  => '',
+        );
+        return $tabs;
+    }
+
+    private static function ids_from_csv($csv) {
+        $ids = array_filter(array_map('absint', preg_split('/[\s,]+/', (string) $csv)));
+        return array_values(array_unique($ids));
+    }
+
+    public static function coupon_panel($coupon_id) {
+        $coupon_id = absint($coupon_id);
+        $db = self::db();
+        $p = wp_parse_args(self::parent($coupon_id) ?: array(), self::parent_defaults());
+        $base = strtoupper(get_the_title($coupon_id));
+        $has_row = (bool) self::parent($coupon_id);
+        $stats = array('total' => 0, 'used' => 0, 'disabled' => 0, 'uses' => 0);
+        $batches = array();
+        if ($db && $has_row) {
+            $s = $db->get_row($db->prepare('SELECT COUNT(*) t, SUM(uses_count>0) u, SUM(status=1) d, SUM(uses_count) x FROM ' . self::T_CODES . ' WHERE coupon_id = %d', $coupon_id), ARRAY_A);
+            if ($s) { $stats = array('total' => (int) $s['t'], 'used' => (int) $s['u'], 'disabled' => (int) $s['d'], 'uses' => (int) $s['x']); }
+            $batches = $db->get_col($db->prepare('SELECT DISTINCT batch_id FROM ' . self::T_CODES . ' WHERE coupon_id = %d ORDER BY batch_id DESC LIMIT 200', $coupon_id));
+        }
+        $addon_tabs = apply_filters('bzj_cc_admin_tabs', array(), $coupon_id);
+        $sets = self::charsets();
+        ?>
+        <div id="bzj_cc_panel" class="panel woocommerce_options_panel hidden"
+             data-ajax="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
+             data-post="<?php echo esc_url(admin_url('admin-post.php')); ?>"
+             data-nonce="<?php echo esc_attr(wp_create_nonce(self::NONCE)); ?>"
+             data-export-nonce="<?php echo esc_attr(wp_create_nonce('bzj_cc_export_' . $coupon_id)); ?>"
+             data-coupon="<?php echo (int) $coupon_id; ?>">
+            <?php if (!$db) : ?>
+                <div class="notice notice-error inline"><p><?php esc_html_e('Cannot connect to the koware_iapd database. Child codes are unavailable.', 'bzj-cc'); ?></p></div>
+            <?php endif; ?>
+            <h2 class="nav-tab-wrapper bzj-cc-nav">
+                <a href="#" class="nav-tab nav-tab-active" data-tab="settings"><?php esc_html_e('Settings', 'bzj-cc'); ?></a>
+                <a href="#" class="nav-tab" data-tab="generate"><?php esc_html_e('Generate', 'bzj-cc'); ?></a>
+                <a href="#" class="nav-tab" data-tab="codes"><?php esc_html_e('Codes', 'bzj-cc'); ?></a>
+                <a href="#" class="nav-tab" data-tab="export"><?php esc_html_e('Export', 'bzj-cc'); ?></a>
+                <a href="#" class="nav-tab" data-tab="gating"><?php esc_html_e('Gated Content', 'bzj-cc'); ?></a>
+                <?php foreach ($addon_tabs as $slug => $t) : ?>
+                    <a href="#" class="nav-tab" data-tab="addon-<?php echo esc_attr($slug); ?>"><?php echo esc_html($t['label']); ?></a>
+                <?php endforeach; ?>
+            </h2>
+
+            <div class="bzj-cc-sec" data-sec="settings">
+                <?php
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_enabled', 'label' => __('Enable child codes', 'bzj-cc'),
+                    'description' => __('When enabled and codes exist, the parent code alone is rejected. Customers must use a full child code.', 'bzj-cc'),
+                    'value' => $p['enabled'] ? 'yes' : 'no', 'cbvalue' => 'yes'));
+                woocommerce_wp_select(array('id' => 'bzj_cc_position', 'label' => __('Code format', 'bzj-cc'), 'value' => $p['position'],
+                    'options' => array('suffix' => 'Suffix (A1B2-1234567)', 'prefix' => 'Prefix (1234567-A1B2)', 'independent' => 'Independent (1234567)')));
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_sep', 'label' => __('Separator', 'bzj-cc'), 'value' => $p['sep'],
+                    'desc_tip' => true, 'description' => 'Up to 5 characters: letters, digits, dash, underscore, dot. Ignored for gapless and independent codes.'));
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_gapless', 'label' => __('Gapless', 'bzj-cc'),
+                    'description' => __('No separator (A1B21234567).', 'bzj-cc'), 'value' => ($has_row && $p['sep'] === '') ? 'yes' : 'no', 'cbvalue' => 'yes'));
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_length', 'label' => __('Random part length', 'bzj-cc'), 'type' => 'number',
+                    'value' => (int) $p['code_length'], 'custom_attributes' => array('min' => 4, 'max' => 32, 'step' => 1)));
+                $opts = array();
+                foreach ($sets as $k => $v) { $opts[$k] = $v['label']; }
+                woocommerce_wp_select(array('id' => 'bzj_cc_charset', 'label' => __('Characters', 'bzj-cc'), 'value' => $p['charset_key'], 'options' => $opts));
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_uses', 'label' => __('Uses per child code', 'bzj-cc'), 'type' => 'number',
+                    'value' => (int) $p['default_uses'], 'desc_tip' => true,
+                    'description' => '1 = single use (default). 0 = unlimited.', 'custom_attributes' => array('min' => 0, 'step' => 1)));
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_apply_uses', 'label' => __('Apply to existing codes', 'bzj-cc'),
+                    'description' => __('Also overwrite the uses limit on all codes already generated.', 'bzj-cc'), 'value' => 'no', 'cbvalue' => 'yes'));
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_allow_checkout', 'label' => __('Allow at checkout', 'bzj-cc'),
+                    'description' => __('Child codes apply the parent discount in the cart.', 'bzj-cc'), 'value' => $p['allow_checkout'] ? 'yes' : 'no', 'cbvalue' => 'yes'));
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_allow_redeem', 'label' => __('Allow in redemption form', 'bzj-cc'),
+                    'description' => __('Codes can be entered in the [bzj_cc_redeem] shortcode form and in gates.', 'bzj-cc'), 'value' => $p['allow_redeem'] ? 'yes' : 'no', 'cbvalue' => 'yes'));
+                ?>
+                <p class="form-field"><label><?php esc_html_e('Example', 'bzj-cc'); ?></label>
+                    <code><?php echo esc_html(self::example($base !== '' ? $base : 'CODE', $p)); ?></code></p>
+                <p class="form-field"><label><?php esc_html_e('Statistics', 'bzj-cc'); ?></label>
+                    <?php echo esc_html(sprintf('%d codes, %d used at least once, %d disabled, %d total redemptions', $stats['total'], $stats['used'], $stats['disabled'], $stats['uses'])); ?></p>
+            </div>
+
+            <div class="bzj-cc-sec" data-sec="generate" style="display:none">
+                <?php
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_qty', 'label' => __('Generate codes', 'bzj-cc'), 'type' => 'number', 'value' => '',
+                    'desc_tip' => true, 'description' => 'Number of new unique codes to add (max 100,000 per save). Generated when you click Publish/Update.',
+                    'custom_attributes' => array('min' => 0, 'max' => 100000, 'step' => 1)));
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_batch', 'label' => __('Batch label', 'bzj-cc'), 'value' => '',
+                    'desc_tip' => true, 'description' => 'Optional label for this campaign batch (letters, digits, dashes; 32 chars). Default is a timestamp.'));
+                ?>
+                <p class="description" style="padding:0 12px;"><?php esc_html_e('Save settings and generate in one step: fill the quantity, then click Publish or Update. Codes are unique across all coupons.', 'bzj-cc'); ?></p>
+            </div>
+
+            <div class="bzj-cc-sec" data-sec="codes" style="display:none">
+                <p class="bzj-cc-bar">
+                    <input type="search" id="bzj_cc_search" placeholder="Search codes" />
+                    <select id="bzj_cc_status">
+                        <option value="">All</option><option value="active">Usable</option><option value="unused">Unused</option>
+                        <option value="used">Used</option><option value="disabled">Disabled</option>
+                    </select>
+                    <button type="button" class="button" id="bzj_cc_refresh">Filter</button>
+                </p>
+                <div id="bzj_cc_list"></div>
+                <p class="bzj-cc-bar">
+                    <select id="bzj_cc_op">
+                        <option value="disable">Disable selected</option><option value="enable">Enable selected</option>
+                        <option value="set_uses">Set uses allowed</option><option value="delete">Delete selected (unused only)</option>
+                    </select>
+                    <input type="number" id="bzj_cc_op_uses" min="0" value="1" style="width:80px" />
+                    <button type="button" class="button button-primary" id="bzj_cc_apply_op">Apply to selected</button>
+                </p>
+                <p class="bzj-cc-bar">
+                    <textarea id="bzj_cc_codes_text" rows="3" placeholder="Or paste codes, one per line, then use the action above"></textarea>
+                    <button type="button" class="button" id="bzj_cc_apply_text">Apply to pasted codes</button>
+                </p>
+                <p id="bzj_cc_op_msg"></p>
+            </div>
+
+            <div class="bzj-cc-sec" data-sec="export" style="display:none">
+                <p class="description" style="padding:0 12px;"><?php esc_html_e('CSV has a header row, ready for Photoshop Variable Data Sets, Illustrator or InDesign data merge.', 'bzj-cc'); ?></p>
+                <p class="form-field"><label>Batch</label>
+                    <select id="bzj_cc_x_batch"><option value="">All batches</option>
+                        <?php foreach ($batches as $b) { echo '<option value="' . esc_attr($b) . '">' . esc_html($b) . '</option>'; } ?>
+                    </select></p>
+                <p class="form-field"><label>Include</label>
+                    <select id="bzj_cc_x_scope"><option value="usable">Usable codes only</option><option value="unused">Unused codes only</option><option value="all">All codes</option></select></p>
+                <p class="form-field"><label>Columns</label>
+                    <select id="bzj_cc_x_cols"><option value="print">Print (serial, code)</option><option value="full">Full details</option></select></p>
+                <p class="form-field"><label>Format</label>
+                    <select id="bzj_cc_x_fmt"><option value="csv">CSV</option><option value="txt">TXT (one code per line)</option></select></p>
+                <p style="padding:0 12px;"><button type="button" class="button button-primary" id="bzj_cc_export_btn">Download export</button></p>
+            </div>
+
+            <div class="bzj-cc-sec" data-sec="gating" style="display:none">
+                <?php
+                woocommerce_wp_text_input(array('id' => 'bzj_cc_gate_ids', 'label' => __('Gated post IDs', 'bzj-cc'), 'value' => $p['gate_ids'],
+                    'desc_tip' => true, 'description' => 'Comma-separated IDs of pages, posts or any public content type. A valid child code unlocks all of them.'));
+                woocommerce_wp_textarea_input(array('id' => 'bzj_cc_gate_message', 'label' => __('Gate message', 'bzj-cc'), 'value' => $p['gate_message'],
+                    'placeholder' => 'This content is locked. Enter your code to continue.'));
+                woocommerce_wp_checkbox(array('id' => 'bzj_cc_gate_consumes', 'label' => __('Unlocking uses a code', 'bzj-cc'),
+                    'description' => __('Entering a code at a gate consumes one use.', 'bzj-cc'), 'value' => $p['gate_consumes'] ? 'yes' : 'no', 'cbvalue' => 'yes'));
+                $gids = self::ids_from_csv($p['gate_ids']);
+                if ($gids) {
+                    echo '<p class="form-field"><label>Gated items</label><span>';
+                    foreach ($gids as $gid) {
+                        echo esc_html(get_the_title($gid) ?: ('#' . $gid)) . ' (#' . (int) $gid . ', ' . esc_html((string) get_post_type($gid)) . ')<br>';
+                    }
+                    echo '</span></p>';
+                }
+                ?>
+            </div>
+
+            <?php foreach ($addon_t
 
 <<STOP PERPLEXITY-3>>
+
+<<START PERPLEXITY-4>>
+
+NULL
+
+<<STOP PERPLEXITY-4>>
 
 <<START ANTIGRAVITY-1>>
 
