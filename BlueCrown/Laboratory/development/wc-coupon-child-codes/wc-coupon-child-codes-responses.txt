@@ -3325,9 +3325,1238 @@ NULL
 
 <<START PERPLEXITY-1>>
 
-NULL
+I couldn't open any of the GitHub resources. The fetch calls for `db_helpers.php` and the platform-responses file both failed, and I haven't read the WooCommerce or myCRED sources in this session. Nothing below comes from `db_helpers.php` or the earlier platform responses, so I haven't merged their recommendations. I wrote the plugin against the WooCommerce and myCRED APIs I know, which are `woocommerce_get_shop_coupon_data`, `woocommerce_coupon_is_valid` and `mycred_add()`. I haven't run it. Please test it on staging first.
+
+## Design decisions
+
+- **One row per code, not one row per coupon.** A single row holding thousands of codes can't be indexed, so each lookup would scan a text blob. It also can't increment a use counter atomically, so two simultaneous checkouts could both redeem the same code. Per-code rows with a `UNIQUE(code)` key give O(log n) lookups and guaranteed uniqueness. They also allow a single-statement redemption (`UPDATE … WHERE uses < max_uses`). 10k codes a month is small for InnoDB.
+- **Your proposal's "used codes" and "disabled codes" fields** become the `uses` and `status` columns, plus a redemption log table.
+- **Database connection.** The plugin includes `shared/db_helpers.php` if it finds it. It then reads `IAPD_DB_HOST`, `IAPD_DB_USER`, `IAPD_DB_PASS` and `IAPD_DB_NAME` if those constants are defined. Otherwise it falls back to WordPress's own `DB_*` credentials with the database name `koware_iapd`. If your helper uses different names, hook the `bjcc_db_credentials` filter. It's a one-line change.
+- **Checkout.** A child code resolves to a virtual copy of the parent coupon, so all of the parent's rules apply. The parent code alone is rejected once codes exist.
+- **Usage counting.** A use is reserved when the order is created. It's released if the order is cancelled, fails or is refunded, and re-reserved if the order is revived. A code held by the customer's own pending order stays valid on payment retry.
+- **Added beyond your proposal.** I added brute-force rate limiting, a duplicate-safe batch generator and a capacity check. I also added a streamed CSV/TXT export with a serial column, myCRED balance checks and point reversal on refund, and signed gate cookies.
+- **Admin.** A "Child Codes" tab on the coupon screen handles settings, generation and export. A sub-page sits under the existing `buzzjuice` menu, or under WooCommerce if that menu isn't found.
+
+## Plugin: `wp-content/mu-plugins/buzzjuice-coupon-child-codes.php`
+
+```php
+<?php
+/**
+ * Plugin Name: BuzzJuice Coupon Child Codes (MU)
+ * Description: Generates unique child codes for WooCommerce coupons, stores them in koware_iapd, supports myCRED points redemption, content gating and CSV/TXT export for printing.
+ * Version: 1.0.0
+ * Author: BuzzJuice
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+if ( class_exists( 'BJCC' ) ) {
+	return;
+}
+
+final class BJCC {
+
+	const VER        = '1.0.0';
+	const DB_VER     = '1.0.0';
+	const COOKIE     = 'bjcc_unlock';
+	const MENU_SLUG  = 'bjcc-child-codes';
+	const MAX_BATCH  = 50000;
+
+	private static $db       = null;
+	private static $cache    = array();
+	private static $locked   = array();
+	private static $db_error = false;
+
+	/* ------------------------------------------------------------------ *
+	 * Boot
+	 * ------------------------------------------------------------------ */
+
+	public static function boot() {
+		add_action( 'plugins_loaded', array( __CLASS__, 'init' ), 20 );
+	}
+
+	public static function init() {
+		if ( ! class_exists( 'WooCommerce' ) ) {
+			return;
+		}
+
+		add_action( 'init', array( __CLASS__, 'maybe_install' ), 5 );
+
+		// Checkout / coupon engine.
+		add_filter( 'woocommerce_get_shop_coupon_data', array( __CLASS__, 'virtual_coupon' ), 10, 3 );
+		add_filter( 'woocommerce_coupon_is_valid', array( __CLASS__, 'validate_coupon' ), 10, 3 );
+		add_action( 'woocommerce_checkout_order_processed', array( __CLASS__, 'on_classic_order' ), 10, 3 );
+		add_action( 'woocommerce_store_api_checkout_order_processed', array( __CLASS__, 'on_order' ), 10, 1 );
+		add_action( 'woocommerce_order_status_changed', array( __CLASS__, 'on_status_change' ), 10, 4 );
+
+		// Coupon admin UI.
+		add_filter( 'woocommerce_coupon_data_tabs', array( __CLASS__, 'coupon_tab' ) );
+		add_action( 'woocommerce_coupon_data_panels', array( __CLASS__, 'coupon_panel' ) );
+		add_action( 'woocommerce_coupon_options_save', array( __CLASS__, 'save_coupon' ), 10, 2 );
+		add_action( 'wp_ajax_bjcc_generate', array( __CLASS__, 'ajax_generate' ) );
+		add_action( 'admin_post_bjcc_export', array( __CLASS__, 'handle_export' ) );
+		add_action( 'admin_post_bjcc_code_action', array( __CLASS__, 'handle_code_action' ) );
+		add_action( 'admin_menu', array( __CLASS__, 'admin_menu' ), 999 );
+
+		// Front end.
+		add_shortcode( 'bjcc_redeem', array( __CLASS__, 'shortcode_redeem' ) );
+		add_action( 'template_redirect', array( __CLASS__, 'gate_request' ), 1 );
+		add_filter( 'the_content', array( __CLASS__, 'gate_content' ), 1 );
+		add_filter( 'get_the_excerpt', array( __CLASS__, 'gate_excerpt' ), 1, 2 );
+
+		// myCRED label.
+		add_filter( 'mycred_all_references', array( __CLASS__, 'mycred_refs' ) );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Database (koware_iapd)
+	 * ------------------------------------------------------------------ */
+
+	public static function t( $name ) {
+		return 'iapd_wc_child_' . $name;
+	}
+
+	public static function db() {
+		if ( self::$db ) {
+			return self::$db;
+		}
+		global $wpdb;
+
+		$candidates = array(
+			rtrim( ABSPATH, '/\\' ) . '/shared/db_helpers.php',
+			dirname( rtrim( ABSPATH, '/\\' ) ) . '/shared/db_helpers.php',
+			dirname( WP_CONTENT_DIR ) . '/shared/db_helpers.php',
+		);
+		foreach ( apply_filters( 'bjcc_db_helper_files', $candidates ) as $file ) {
+			if ( is_readable( $file ) ) {
+				try {
+					include_once $file;
+				} catch ( \Throwable $e ) {
+					error_log( 'BJCC: db_helpers include failed: ' . $e->getMessage() );
+				}
+				break;
+			}
+		}
+
+		$creds = apply_filters( 'bjcc_db_credentials', null );
+		if ( ! is_array( $creds ) ) {
+			$creds = array(
+				'host' => defined( 'IAPD_DB_HOST' ) ? IAPD_DB_HOST : DB_HOST,
+				'user' => defined( 'IAPD_DB_USER' ) ? IAPD_DB_USER : DB_USER,
+				'pass' => defined( 'IAPD_DB_PASS' ) ? IAPD_DB_PASS : DB_PASSWORD,
+				'name' => defined( 'IAPD_DB_NAME' ) ? IAPD_DB_NAME : 'koware_iapd',
+			);
+		}
+
+		if ( $creds['name'] === DB_NAME && $creds['host'] === DB_HOST && $creds['user'] === DB_USER ) {
+			self::$db = $wpdb;
+		} else {
+			$d = new wpdb( $creds['user'], $creds['pass'], $creds['name'], $creds['host'] );
+			$d->suppress_errors( true );
+			$d->show_errors( false );
+			self::$db = $d;
+		}
+		if ( empty( self::$db->dbh ) ) {
+			self::$db_error = true;
+		}
+		return self::$db;
+	}
+
+	public static function maybe_install() {
+		if ( get_option( 'bjcc_db_ver' ) === self::DB_VER ) {
+			return;
+		}
+		$db = self::db();
+		if ( self::$db_error ) {
+			return;
+		}
+		$cs = 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci';
+
+		$q1 = 'CREATE TABLE IF NOT EXISTS ' . self::t( 'codes' ) . " (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			coupon_id BIGINT UNSIGNED NOT NULL,
+			batch_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			code VARCHAR(64) NOT NULL,
+			max_uses INT UNSIGNED NOT NULL DEFAULT 1,
+			uses INT UNSIGNED NOT NULL DEFAULT 0,
+			status TINYINT UNSIGNED NOT NULL DEFAULT 1,
+			points DECIMAL(20,4) NULL DEFAULT NULL,
+			created_at DATETIME NOT NULL,
+			last_used_at DATETIME NULL DEFAULT NULL,
+			PRIMARY KEY (id),
+			UNIQUE KEY code (code),
+			KEY coupon_status (coupon_id, status),
+			KEY batch (batch_id)
+		) $cs";
+
+		$q2 = 'CREATE TABLE IF NOT EXISTS ' . self::t( 'batches' ) . " (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			coupon_id BIGINT UNSIGNED NOT NULL,
+			qty INT UNSIGNED NOT NULL DEFAULT 0,
+			params TEXT NULL,
+			created_by BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			PRIMARY KEY (id),
+			KEY coupon_id (coupon_id)
+		) $cs";
+
+		$q3 = 'CREATE TABLE IF NOT EXISTS ' . self::t( 'log' ) . " (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			code_id BIGINT UNSIGNED NOT NULL,
+			coupon_id BIGINT UNSIGNED NOT NULL,
+			user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			order_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			context VARCHAR(16) NOT NULL DEFAULT '',
+			ref VARCHAR(64) NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL,
+			PRIMARY KEY (id),
+			KEY code_id (code_id),
+			KEY coupon_id (coupon_id),
+			KEY order_id (order_id)
+		) $cs";
+
+		foreach ( array( $q1, $q2, $q3 ) as $q ) {
+			$db->query( $q );
+		}
+		update_option( 'bjcc_db_ver', self::DB_VER, true );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Settings
+	 * ------------------------------------------------------------------ */
+
+	public static function defaults() {
+		return array(
+			'enabled'       => 'no',
+			'position'      => 'suffix',
+			'separator'     => '-',
+			'length'        => 7,
+			'charset'       => 'alnum',
+			'default_uses'  => 1,
+			'mode'          => 'discount',
+			'points_type'   => '',
+			'points_amount' => 0,
+			'gated_ids'     => '',
+			'gate_days'     => 30,
+		);
+	}
+
+	public static function settings( $coupon_id ) {
+		$saved = get_post_meta( (int) $coupon_id, '_bjcc', true );
+		return wp_parse_args( is_array( $saved ) ? $saved : array(), self::defaults() );
+	}
+
+	public static function sanitize_settings( $in ) {
+		$d   = self::defaults();
+		$out = array();
+		$out['enabled']       = ( isset( $in['enabled'] ) && 'yes' === $in['enabled'] ) ? 'yes' : 'no';
+		$out['position']      = in_array( $in['position'] ?? '', array( 'suffix', 'prefix', 'independent' ), true ) ? $in['position'] : $d['position'];
+		$sep                  = isset( $in['separator'] ) ? (string) $in['separator'] : $d['separator'];
+		$out['separator']     = preg_match( '/^[-_.]{0,1}$/', $sep ) ? $sep : '-';
+		$out['length']        = max( 4, min( 32, absint( $in['length'] ?? 7 ) ) );
+		$out['charset']       = in_array( $in['charset'] ?? '', array( 'alnum', 'numeric', 'alpha', 'hex' ), true ) ? $in['charset'] : 'alnum';
+		$out['default_uses']  = max( 1, min( 100000, absint( $in['default_uses'] ?? 1 ) ) );
+		$out['mode']          = in_array( $in['mode'] ?? '', array( 'discount', 'discount_points', 'points_only', 'access_only' ), true ) ? $in['mode'] : 'discount';
+		$out['points_type']   = sanitize_key( $in['points_type'] ?? '' );
+		$out['points_amount'] = (float) ( $in['points_amount'] ?? 0 );
+		$out['gated_ids']     = implode( ',', self::parse_ids( $in['gated_ids'] ?? '' ) );
+		$out['gate_days']     = max( 1, min( 3650, absint( $in['gate_days'] ?? 30 ) ) );
+		return $out;
+	}
+
+	public static function parse_ids( $str ) {
+		$out = array();
+		foreach ( preg_split( '/[\s,]+/', (string) $str, -1, PREG_SPLIT_NO_EMPTY ) as $tok ) {
+			$id = ctype_digit( $tok ) ? (int) $tok : (int) url_to_postid( esc_url_raw( $tok ) );
+			if ( $id && get_post( $id ) ) {
+				$out[ $id ] = $id;
+			}
+		}
+		return array_values( $out );
+	}
+
+	public static function save_settings( $coupon_id, $raw ) {
+		$s = self::sanitize_settings( $raw );
+		update_post_meta( $coupon_id, '_bjcc', $s );
+
+		$idx = get_option( 'bjcc_gate_index', array() );
+		$idx = is_array( $idx ) ? $idx : array();
+		foreach ( $idx as $pid => $cids ) {
+			$idx[ $pid ] = array_values( array_diff( (array) $cids, array( $coupon_id ) ) );
+			if ( ! $idx[ $pid ] ) {
+				unset( $idx[ $pid ] );
+			}
+		}
+		if ( 'yes' === $s['enabled'] ) {
+			foreach ( self::parse_ids( $s['gated_ids'] ) as $pid ) {
+				$idx[ $pid ][] = $coupon_id;
+			}
+		}
+		update_option( 'bjcc_gate_index', $idx, true );
+		return $s;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Code generation
+	 * ------------------------------------------------------------------ */
+
+	private static function charset( $key ) {
+		$sets = array(
+			'alnum'   => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
+			'numeric' => '0123456789',
+			'alpha'   => 'ABCDEFGHJKLMNPQRSTUVWXYZ',
+			'hex'     => '0123456789ABCDEF',
+		);
+		return $sets[ $key ] ?? $sets['alnum'];
+	}
+
+	private static function token( $len, $set ) {
+		$n = strlen( $set );
+		$o = '';
+		for ( $i = 0; $i < $len; $i++ ) {
+			$o .= $set[ random_int( 0, $n - 1 ) ];
+		}
+		return $o;
+	}
+
+	private static function compose( $parent, $token, $s ) {
+		$p   = strtoupper( $parent );
+		$sep = $s['separator'];
+		switch ( $s['position'] ) {
+			case 'prefix':
+				return $token . $sep . $p;
+			case 'independent':
+				return $token;
+			default:
+				return $p . $sep . $token;
+		}
+	}
+
+	public static function generate( $coupon_id, $qty, $parent_code, $user_id = 0 ) {
+		$qty = max( 1, min( self::MAX_BATCH, (int) $qty ) );
+		$s   = self::settings( $coupon_id );
+		$db  = self::db();
+		if ( self::$db_error ) {
+			return new WP_Error( 'bjcc_db', __( 'Cannot connect to the koware_iapd database.', 'bjcc' ) );
+		}
+		if ( 'independent' !== $s['position'] && '' === trim( $parent_code ) ) {
+			return new WP_Error( 'bjcc_code', __( 'Enter the coupon code first.', 'bjcc' ) );
+		}
+		$set      = self::charset( $s['charset'] );
+		$capacity = pow( strlen( $set ), $s['length'] );
+		if ( $qty > $capacity * 0.5 ) {
+			return new WP_Error( 'bjcc_cap', __( 'The code length and character set cannot safely produce that many unique codes. Increase the length.', 'bjcc' ) );
+		}
+
+		@set_time_limit( 300 );
+		$now = gmdate( 'Y-m-d H:i:s' );
+		$db->insert(
+			self::t( 'batches' ),
+			array(
+				'coupon_id'  => $coupon_id,
+				'qty'        => 0,
+				'params'     => wp_json_encode( $s + array( 'parent' => strtoupper( $parent_code ), 'requested' => $qty ) ),
+				'created_by' => (int) $user_id,
+				'created_at' => $now,
+			)
+		);
+		$batch = (int) $db->insert_id;
+		if ( ! $batch ) {
+			return new WP_Error( 'bjcc_db', __( 'Could not create the batch record.', 'bjcc' ) );
+		}
+
+		$made  = 0;
+		$loops = (int) ceil( $qty / 500 ) + 50;
+		while ( $made < $qty && $loops-- > 0 ) {
+			$chunk = min( 500, $qty - $made );
+			$codes = array();
+			while ( count( $codes ) < $chunk ) {
+				$codes[ self::compose( $parent_code, self::token( $s['length'], $set ), $s ) ] = 1;
+			}
+			$vals = array();
+			foreach ( array_keys( $codes ) as $c ) {
+				$vals[] = $db->prepare( '(%d,%d,%s,%d,%s)', $coupon_id, $batch, $c, $s['default_uses'], $now );
+			}
+			$db->query( 'INSERT IGNORE INTO ' . self::t( 'codes' ) . ' (coupon_id,batch_id,code,max_uses,created_at) VALUES ' . implode( ',', $vals ) );
+			$made += max( 0, (int) $db->rows_affected );
+		}
+		$db->update( self::t( 'batches' ), array( 'qty' => $made ), array( 'id' => $batch ) );
+		unset( self::$locked[ $coupon_id ] );
+		return array( 'batch' => $batch, 'made' => $made );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Lookups
+	 * ------------------------------------------------------------------ */
+
+	public static function norm( $code ) {
+		return strtoupper( trim( (string) $code ) );
+	}
+
+	public static function find( $code ) {
+		$code = self::norm( $code );
+		if ( '' === $code || strlen( $code ) > 64 || preg_match( '/\s/', $code ) ) {
+			return null;
+		}
+		if ( array_key_exists( $code, self::$cache ) ) {
+			return self::$cache[ $code ];
+		}
+		$db = self::db();
+		if ( self::$db_error ) {
+			return null;
+		}
+		$row = $db->get_row( $db->prepare( 'SELECT * FROM ' . self::t( 'codes' ) . ' WHERE code = %s LIMIT 1', $code ) );
+		self::$cache[ $code ] = $row ? $row : null;
+		return self::$cache[ $code ];
+	}
+
+	public static function parent_locked( $coupon_id ) {
+		$coupon_id = (int) $coupon_id;
+		if ( isset( self::$locked[ $coupon_id ] ) ) {
+			return self::$locked[ $coupon_id ];
+		}
+		$s = self::settings( $coupon_id );
+		if ( 'yes' !== $s['enabled'] ) {
+			return self::$locked[ $coupon_id ] = false;
+		}
+		$db = self::db();
+		if ( self::$db_error ) {
+			return self::$locked[ $coupon_id ] = false;
+		}
+		$has = $db->get_var( $db->prepare( 'SELECT 1 FROM ' . self::t( 'codes' ) . ' WHERE coupon_id = %d LIMIT 1', $coupon_id ) );
+		return self::$locked[ $coupon_id ] = (bool) $has;
+	}
+
+	public static function consume( $row, $context, $user_id = 0, $order_id = 0, $ref = '' ) {
+		$db = self::db();
+		$n  = $db->query(
+			$db->prepare(
+				'UPDATE ' . self::t( 'codes' ) . ' SET uses = uses + 1, last_used_at = %s WHERE id = %d AND status = 1 AND uses < max_uses',
+				gmdate( 'Y-m-d H:i:s' ),
+				$row->id
+			)
+		);
+		if ( 1 !== (int) $n ) {
+			return false;
+		}
+		$db->insert(
+			self::t( 'log' ),
+			array(
+				'code_id'    => $row->id,
+				'coupon_id'  => $row->coupon_id,
+				'user_id'    => (int) $user_id,
+				'order_id'   => (int) $order_id,
+				'context'    => substr( $context, 0, 16 ),
+				'ref'        => substr( $ref, 0, 64 ),
+				'created_at' => gmdate( 'Y-m-d H:i:s' ),
+			)
+		);
+		self::$cache = array();
+		return true;
+	}
+
+	public static function release( $row ) {
+		$db = self::db();
+		$db->query( $db->prepare( 'UPDATE ' . self::t( 'codes' ) . ' SET uses = uses - 1 WHERE id = %d AND uses > 0', $row->id ) );
+		self::$cache = array();
+	}
+
+	private static function points_for( $row, $s ) {
+		if ( null !== $row->points && '' !== $row->points ) {
+			return (float) $row->points;
+		}
+		return (float) $s['points_amount'];
+	}
+
+	private static function points_type( $s ) {
+		if ( $s['points_type'] ) {
+			return $s['points_type'];
+		}
+		return defined( 'MYCRED_DEFAULT_TYPE_KEY' ) ? MYCRED_DEFAULT_TYPE_KEY : 'mycred_default';
+	}
+
+	public static function mycred_on() {
+		return function_exists( 'mycred_add' ) && function_exists( 'mycred_get_users_balance' );
+	}
+
+	/**
+	 * Returns an error string or '' when the row is usable.
+	 * $context: checkout | points | gate
+	 */
+	public static function row_error( $row, $context, $held = false ) {
+		$s = self::settings( $row->coupon_id );
+		if ( 'yes' !== $s['enabled'] || 'publish' !== get_post_status( $row->coupon_id ) ) {
+			return __( 'This code is not currently active.', 'bjcc' );
+		}
+		if ( 1 !== (int) $row->status ) {
+			return __( 'This code has been disabled.', 'bjcc' );
+		}
+		if ( ! $held && (int) $row->uses >= (int) $row->max_uses ) {
+			return __( 'This code has already been used.', 'bjcc' );
+		}
+		$pts = self::points_for( $row, $s );
+
+		if ( 'checkout' === $context ) {
+			if ( in_array( $s['mode'], array( 'points_only', 'access_only' ), true ) ) {
+				return __( 'This code cannot be used at checkout.', 'bjcc' );
+			}
+			if ( 'discount_points' === $s['mode'] && 0.0 !== $pts ) {
+				if ( ! is_user_logged_in() ) {
+					return __( 'Please log in to use this code.', 'bjcc' );
+				}
+				if ( $pts < 0 && self::mycred_on() && (float) mycred_get_users_balance( get_current_user_id(), self::points_type( $s ) ) < abs( $pts ) ) {
+					return __( 'You do not have enough points to use this code.', 'bjcc' );
+				}
+			}
+		} elseif ( 'points' === $context ) {
+			if ( 'points_only' !== $s['mode'] ) {
+				return __( 'This code cannot be redeemed for points.', 'bjcc' );
+			}
+			if ( ! self::mycred_on() ) {
+				return __( 'Points are currently unavailable.', 'bjcc' );
+			}
+			if ( ! is_user_logged_in() ) {
+				return __( 'Please log in to redeem this code.', 'bjcc' );
+			}
+			if ( $pts < 0 && (float) mycred_get_users_balance( get_current_user_id(), self::points_type( $s ) ) < abs( $pts ) ) {
+				return __( 'You do not have enough points to use this code.', 'bjcc' );
+			}
+		}
+		return '';
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * WooCommerce coupon engine
+	 * ------------------------------------------------------------------ */
+
+	public static function virtual_coupon( $data, $code, $coupon ) {
+		if ( false !== $data || ! is_string( $code ) ) {
+			return $data;
+		}
+		$row = self::find( $code );
+		if ( ! $row ) {
+			return $data;
+		}
+		if ( 'publish' !== get_post_status( $row->coupon_id ) ) {
+			return $data;
+		}
+		$p = new WC_Coupon( (int) $row->coupon_id );
+		if ( ! $p->get_id() ) {
+			return $data;
+		}
+		$d = array(
+			'discount_type'              => $p->get_discount_type( 'edit' ),
+			'amount'                     => $p->get_amount( 'edit' ),
+			'free_shipping'              => $p->get_free_shipping( 'edit' ),
+			'individual_use'             => $p->get_individual_use( 'edit' ),
+			'product_ids'                => $p->get_product_ids( 'edit' ),
+			'excluded_product_ids'       => $p->get_excluded_product_ids( 'edit' ),
+			'exclude_sale_items'         => $p->get_exclude_sale_items( 'edit' ),
+			'minimum_amount'             => $p->get_minimum_amount( 'edit' ),
+			'maximum_amount'             => $p->get_maximum_amount( 'edit' ),
+			'email_restrictions'         => $p->get_email_restrictions( 'edit' ),
+			'product_categories'         => $p->get_product_categories( 'edit' ),
+			'excluded_product_categories' => $p->get_excluded_product_categories( 'edit' ),
+			'limit_usage_to_x_items'     => $p->get_limit_usage_to_x_items( 'edit' ),
+			'usage_limit'                => 0,
+			'usage_limit_per_user'       => 0,
+		);
+		$exp = $p->get_date_expires( 'edit' );
+		if ( $exp ) {
+			$d['date_expires'] = $exp;
+		}
+		return $d;
+	}
+
+	private static function held( $code ) {
+		if ( ! function_exists( 'WC' ) || ! WC()->session ) {
+			return false;
+		}
+		$oid = (int) WC()->session->get( 'order_awaiting_payment' );
+		if ( ! $oid ) {
+			return false;
+		}
+		$o = wc_get_order( $oid );
+		if ( ! $o ) {
+			return false;
+		}
+		$held = array_map( 'strtoupper', (array) $o->get_meta( '_bjcc_codes' ) );
+		return in_array( self::norm( $code ), $held, true );
+	}
+
+	public static function validate_coupon( $valid, $coupon, $discounts = null ) {
+		if ( ! $valid ) {
+			return $valid;
+		}
+		if ( ! $coupon->get_id() ) {
+			$row = self::find( $coupon->get_code() );
+			if ( $row ) {
+				$err = self::row_error( $row, 'checkout', self::held( $coupon->get_code() ) );
+				if ( $err ) {
+					throw new Exception( $err, 100 );
+				}
+			}
+			return $valid;
+		}
+		if ( self::parent_locked( $coupon->get_id() ) ) {
+			throw new Exception( __( 'This coupon requires a valid individual code. The base code cannot be used on its own.', 'bjcc' ), 100 );
+		}
+		return $valid;
+	}
+
+	public static function on_classic_order( $order_id, $posted = array(), $order = null ) {
+		$order = $order ? $order : wc_get_order( $order_id );
+		self::on_order( $order );
+	}
+
+	public static function on_order( $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			return;
+		}
+		$held = array_map( 'strtoupper', (array) $order->get_meta( '_bjcc_codes' ) );
+		$new  = $held;
+		$done = array();
+		foreach ( $order->get_coupon_codes() as $c ) {
+			$row = self::find( $c );
+			if ( ! $row ) {
+				continue;
+			}
+			$u = self::norm( $c );
+			if ( in_array( $u, $held, true ) ) {
+				continue;
+			}
+			if ( ! self::consume( $row, 'order', $order->get_user_id(), $order->get_id(), $u ) ) {
+				foreach ( $done as $r ) {
+					self::release( $r );
+				}
+				throw new Exception( sprintf( __( 'The code %s is no longer available.', 'bjcc' ), esc_html( $u ) ) );
+			}
+			$done[] = $row;
+			$new[]  = $u;
+		}
+		if ( $new !== $held ) {
+			$order->update_meta_data( '_bjcc_codes', array_values( array_unique( $new ) ) );
+			$order->save();
+		}
+	}
+
+	public static function on_status_change( $order_id, $from, $to, $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			return;
+		}
+		$drop = array( 'cancelled', 'failed', 'refunded' );
+		$live = array( 'pending', 'on-hold', 'processing', 'completed' );
+
+		if ( in_array( $to, $drop, true ) ) {
+			$codes = (array) $order->get_meta( '_bjcc_codes' );
+			foreach ( $codes as $c ) {
+				$row = self::find( $c );
+				if ( $row ) {
+					self::release( $row );
+				}
+			}
+			if ( $codes ) {
+				$order->update_meta_data( '_bjcc_codes', array() );
+			}
+			self::points_reverse( $order );
+			$order->save();
+			return;
+		}
+		if ( in_array( $to, $live, true ) && in_array( $from, $drop, true ) ) {
+			try {
+				self::on_order( $order );
+			} catch ( Exception $e ) {
+				$order->add_order_note( 'Child code re-reservation failed: ' . $e->getMessage() );
+			}
+		}
+		if ( in_array( $to, array( 'processing', 'completed' ), true ) ) {
+			self::points_award( $order );
+		}
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * myCRED
+	 * ------------------------------------------------------------------ */
+
+	public static function mycred_refs( $refs ) {
+		$refs['bjcc_child_code'] = __( 'Child code redemption', 'bjcc' );
+		return $refs;
+	}
+
+	private static function mycred_apply( $user_id, $amount, $type, $ref_id, $code, $note ) {
+		if ( ! self::mycred_on() || ! $user_id || 0.0 === (float) $amount ) {
+			return true;
+		}
+		return (bool) mycred_add( 'bjcc_child_code', $user_id, (float) $amount, $note, (int) $ref_id, array( 'code' => $code ), $type );
+	}
+
+	public static function points_award( $order ) {
+		if ( $order->get_meta( '_bjcc_points_paid' ) || ! $order->get_user_id() ) {
+			return;
+		}
+		$paid = array();
+		foreach ( (array) $order->get_meta( '_bjcc_codes' ) as $c ) {
+			$row = self::find( $c );
+			if ( ! $row ) {
+				continue;
+			}
+			$s = self::settings( $row->coupon_id );
+			if ( 'discount_points' !== $s['mode'] ) {
+				continue;
+			}
+			$amt = self::points_for( $row, $s );
+			if ( 0.0 === $amt ) {
+				continue;
+			}
+			$type = self::points_type( $s );
+			if ( self::mycred_apply( $order->get_user_id(), $amt, $type, $order->get_id(), $c, sprintf( 'Child code %s (order #%d)', $c, $order->get_id() ) ) ) {
+				$paid[] = array( 'code' => $c, 'amount' => $amt, 'type' => $type );
+			}
+		}
+		if ( $paid ) {
+			$order->update_meta_data( '_bjcc_points_paid', $paid );
+			$order->save();
+		}
+	}
+
+	public static function points_reverse( $order ) {
+		$paid = $order->get_meta( '_bjcc_points_paid' );
+		if ( ! is_array( $paid ) || ! $paid ) {
+			return;
+		}
+		foreach ( $paid as $p ) {
+			self::mycred_apply( $order->get_user_id(), -1 * (float) $p['amount'], $p['type'], $order->get_id(), $p['code'], sprintf( 'Reversal of child code %s (order #%d)', $p['code'], $order->get_id() ) );
+		}
+		$order->delete_meta_data( '_bjcc_points_paid' );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Rate limiting
+	 * ------------------------------------------------------------------ */
+
+	private static function ip() {
+		return apply_filters( 'bjcc_client_ip', isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '0' );
+	}
+
+	private static function rl_key() {
+		return 'bjcc_rl_' . md5( self::ip() . '|' . get_current_user_id() );
+	}
+
+	private static function rl_ok() {
+		return (int) get_transient( self::rl_key() ) < 10;
+	}
+
+	private static function rl_fail() {
+		set_transient( self::rl_key(), (int) get_transient( self::rl_key() ) + 1, 15 * MINUTE_IN_SECONDS );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Shortcode: points redemption
+	 * ------------------------------------------------------------------ */
+
+	public static function shortcode_redeem( $atts ) {
+		$a = shortcode_atts(
+			array(
+				'button'      => __( 'Redeem', 'bjcc' ),
+				'placeholder' => __( 'Enter your code', 'bjcc' ),
+			),
+			$atts,
+			'bjcc_redeem'
+		);
+		$msg = '';
+		$cls = 'woocommerce-info';
+
+		if ( 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) && isset( $_POST['bjcc_redeem_submit'] ) ) {
+			if ( ! isset( $_POST['_bjcc_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_bjcc_nonce'] ) ), 'bjcc_redeem' ) ) {
+				$msg = __( 'Security check failed. Please try again.', 'bjcc' );
+				$cls = 'woocommerce-error';
+			} elseif ( ! self::rl_ok() ) {
+				$msg = __( 'Too many attempts. Please wait a few minutes.', 'bjcc' );
+				$cls = 'woocommerce-error';
+			} else {
+				$res = self::redeem_points( sanitize_text_field( wp_unslash( $_POST['bjcc_code'] ?? '' ) ) );
+				if ( true === $res ) {
+					$msg = __( 'Code redeemed. Your points balance has been updated.', 'bjcc' );
+					$cls = 'woocommerce-message';
+				} else {
+					self::rl_fail();
+					$msg = $res;
+					$cls = 'woocommerce-error';
+				}
+			}
+		}
+		ob_start();
+		if ( $msg ) {
+			echo '<div class="' . esc_attr( $cls ) . '" role="alert">' . esc_html( $msg ) . '</div>';
+		}
+		echo '<form method="post" class="bjcc-redeem-form">';
+		wp_nonce_field( 'bjcc_redeem', '_bjcc_nonce' );
+		echo '<input type="text" name="bjcc_code" autocomplete="off" maxlength="64" required placeholder="' . esc_attr( $a['placeholder'] ) . '" /> ';
+		echo '<button type="submit" name="bjcc_redeem_submit" value="1" class="button">' . esc_html( $a['button'] ) . '</button>';
+		echo '</form>';
+		return ob_get_clean();
+	}
+
+	private static function redeem_points( $code ) {
+		$row = self::find( $code );
+		if ( ! $row ) {
+			return __( 'Invalid code.', 'bjcc' );
+		}
+		$err = self::row_error( $row, 'points' );
+		if ( $err ) {
+			return $err;
+		}
+		$s   = self::settings( $row->coupon_id );
+		$uid = get_current_user_id();
+		if ( ! self::consume( $row, 'points', $uid, 0, self::norm( $code ) ) ) {
+			return __( 'This code has already been used.', 'bjcc' );
+		}
+		$amt = self::points_for( $row, $s );
+		if ( ! self::mycred_apply( $uid, $amt, self::points_type( $s ), $row->id, self::norm( $code ), sprintf( 'Redeemed child code %s', self::norm( $code ) ) ) ) {
+			self::release( $row );
+			return __( 'Points could not be applied. Please try again.', 'bjcc' );
+		}
+		return true;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Content gating
+	 * ------------------------------------------------------------------ */
+
+	private static function gate_coupons( $post_id ) {
+		$idx = get_option( 'bjcc_gate_index', array() );
+		return ( is_array( $idx ) && isset( $idx[ $post_id ] ) ) ? (array) $idx[ $post_id ] : array();
+	}
+
+	private static function sign( $payload ) {
+		return hash_hmac( 'sha256', $payload, wp_salt( 'auth' ) );
+	}
+
+	private static function cookie_map() {
+		if ( empty( $_COOKIE[ self::COOKIE ] ) ) {
+			return array();
+		}
+		$raw = sanitize_text_field( wp_unslash( $_COOKIE[ self::COOKIE ] ) );
+		$pos = strrpos( $raw, '.' );
+		if ( false === $pos ) {
+			return array();
+		}
+		$payload = substr( $raw, 0, $pos );
+		if ( ! hash_equals( self::sign( $payload ), substr( $raw, $pos + 1 ) ) ) {
+			return array();
+		}
+		$map = array();
+		foreach ( explode( ',', $payload ) as $pair ) {
+			$bits = explode( ':', $pair );
+			if ( 2 === count( $bits ) && (int) $bits[1] > time() ) {
+				$map[ (int) $bits[0] ] = (int) $bits[1];
+			}
+		}
+		return $map;
+	}
+
+	private static function set_unlock( $post_id, $days ) {
+		$exp = time() + $days * DAY_IN_SECONDS;
+		$map = self::cookie_map();
+		$map[ $post_id ] = $exp;
+		$pairs = array();
+		foreach ( $map as $p => $e ) {
+			$pairs[] = $p . ':' . $e;
+		}
+		$payload = implode( ',', $pairs );
+		setcookie( self::COOKIE, $payload . '.' . self::sign( $payload ), $exp, COOKIEPATH ? COOKIEPATH : '/', COOKIE_DOMAIN, is_ssl(), true );
+		$_COOKIE[ self::COOKIE ] = $payload . '.' . self::sign( $payload );
+
+		if ( is_user_logged_in() ) {
+			$um = get_user_meta( get_current_user_id(), 'bjcc_unlocked', true );
+			$um = is_array( $um ) ? $um : array();
+			$um[ $post_id ] = $exp;
+			update_user_meta( get_current_user_id(), 'bjcc_unlocked', $um );
+		}
+	}
+
+	public static function is_unlocked( $post_id ) {
+		if ( ! self::gate_coupons( $post_id ) ) {
+			return true;
+		}
+		if ( current_user_can( 'edit_post', $post_id ) ) {
+			return true;
+		}
+		$map = self::cookie_map();
+		if ( isset( $map[ $post_id ] ) ) {
+			return true;
+		}
+		if ( is_user_logged_in() ) {
+			$um = get_user_meta( get_current_user_id(), 'bjcc_unlocked', true );
+			if ( is_array( $um ) && isset( $um[ $post_id ] ) && (int) $um[ $post_id ] > time() ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static function gate_err_key( $post_id ) {
+		return 'bjcc_gerr_' . md5( self::ip() . '|' . get_current_user_id() . '|' . $post_id );
+	}
+
+	public static function gate_request() {
+		if ( 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) && isset( $_POST['bjcc_gate_submit'] ) ) {
+			$pid = absint( $_POST['bjcc_gate_post'] ?? 0 );
+			if ( ! $pid ) {
+				return;
+			}
+			$err = '';
+			if ( ! isset( $_POST['_bjcc_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_bjcc_nonce'] ) ), 'bjcc_gate_' . $pid ) ) {
+				$err = __( 'Security check failed. Please try again.', 'bjcc' );
+			} elseif ( ! self::rl_ok() ) {
+				$err = __( 'Too many attempts. Please wait a few minutes.', 'bjcc' );
+			} else {
+				$res = self::gate_redeem( $pid, sanitize_text_field( wp_unslash( $_POST['bjcc_code'] ?? '' ) ) );
+				if ( true !== $res ) {
+					self::rl_fail();
+					$err = $res;
+				}
+			}
+			if ( $err ) {
+				set_transient( self::gate_err_key( $pid ), $err, 60 );
+			}
+			wp_safe_redirect( get_permalink( $pid ) );
+			exit;
+		}
+		if ( is_singular() ) {
+			$pid = get_queried_object_id();
+			if ( $pid && self::gate_coupons( $pid ) && ! self::is_unlocked( $pid ) ) {
+				nocache_headers();
+				if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+					define( 'DONOTCACHEPAGE', true );
+				}
+			}
+		}
+	}
+
+	private static function gate_redeem( $post_id, $code ) {
+		$row = self::find( $code );
+		if ( ! $row ) {
+			return __( 'Invalid code.', 'bjcc' );
+		}
+		if ( ! in_array( (int) $row->coupon_id, array_map( 'intval', self::gate_coupons( $post_id ) ), true ) ) {
+			return __( 'This code does not unlock this content.', 'bjcc' );
+		}
+		$err = self::row_error( $row, 'gate' );
+		if ( $err ) {
+			return $err;
+		}
+		if ( ! self::consume( $row, 'gate', get_current_user_id(), 0, self::norm( $code ) . '@' . $post_id ) ) {
+			return __( 'This code has already been used.', 'bjcc' );
+		}
+		$s = self::settings( $row->coupon_id );
+		self::set_unlock( $post_id, (int) $s['gate_days'] );
+		return true;
+	}
+
+	private static function gate_html( $post_id ) {
+		$err = get_transient( self::gate_err_key( $post_id ) );
+		if ( $err ) {
+			delete_transient( self::gate_err_key( $post_id ) );
+		}
+		$h  = '<div class="bjcc-gate" style="max-width:520px;margin:2em auto;padding:1.5em;border:1px solid #ddd;border-radius:6px;text-align:center">';
+		$h .= '<p>' . esc_html( apply_filters( 'bjcc_gate_message', __( 'This content is restricted. Enter your access code to continue.', 'bjcc' ), $post_id ) ) . '</p>';
+		if ( $err ) {
+			$h .= '<p class="woocommerce-error" role="alert" style="color:#b32d2e">' . esc_html( $err ) . '</p>';
+		}
+		$h .= '<form method="post" action="' . esc_url( get_permalink( $post_id ) ) . '">';
+		$h .= wp_nonce_field( 'bjcc_gate_' . $post_id, '_bjcc_nonce', true, false );
+		$h .= '<input type="hidden" name="bjcc_gate_post" value="' . (int) $post_id . '" />';
+		$h .= '<input type="text" name="bjcc_code" autocomplete="off" maxlength="64" required placeholder="' . esc_attr__( 'Access code', 'bjcc' ) . '" /> ';
+		$h .= '<button type="submit" name="bjcc_gate_submit" value="1" class="button">' . esc_html__( 'Unlock', 'bjcc' ) . '</button>';
+		$h .= '</form></div>';
+		return $h;
+	}
+
+	public static function gate_content( $content ) {
+		$pid = get_the_ID();
+		if ( ! $pid || is_admin() || ! self::gate_coupons( $pid ) || self::is_unlocked( $pid ) ) {
+			return $content;
+		}
+		return self::gate_html( $pid );
+	}
+
+	public static function gate_excerpt( $excerpt, $post = null ) {
+		$pid = $post ? $post->ID : get_the_ID();
+		if ( $pid && ! is_admin() && self::gate_coupons( $pid ) && ! self::is_unlocked( $pid ) ) {
+			return '';
+		}
+		return $excerpt;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Coupon edit screen
+	 * ------------------------------------------------------------------ */
+
+	public static function coupon_tab( $tabs ) {
+		$tabs['bjcc'] = array(
+			'label'  => __( 'Child Codes', 'bjcc' ),
+			'target' => 'bjcc_coupon_data',
+			'class'  => '',
+		);
+		return $tabs;
+	}
+
+	private static function stats( $coupon_id ) {
+		$db = self::db();
+		if ( self::$db_error ) {
+			return null;
+		}
+		return $db->get_row(
+			$db->prepare(
+				'SELECT COUNT(*) total, SUM(status=1) active, SUM(status=0) disabled, SUM(uses>=max_uses) exhausted, COALESCE(SUM(uses),0) uses FROM ' . self::t( 'codes' ) . ' WHERE coupon_id = %d',
+				$coupon_id
+			)
+		);
+	}
+
+	private static function export_url( $coupon_id, $args = array() ) {
+		return wp_nonce_url(
+			add_query_arg( array_merge( array( 'action' => 'bjcc_export', 'coupon_id' => $coupon_id ), $args ), admin_url( 'admin-post.php' ) ),
+			'bjcc_export'
+		);
+	}
+
+	public static function coupon_panel() {
+		global $post;
+		$id = (int) $post->ID;
+		$s  = self::settings( $id );
+		$st = self::stats( $id );
+		$types = function_exists( 'mycred_get_types' ) ? mycred_get_types() : array();
+		wp_nonce_field( 'bjcc_meta', 'bjcc_meta_nonce' );
+		?>
+		<div id="bjcc_coupon_data" class="panel woocommerce_options_panel" style="display:none">
+			<div class="options_group">
+				<p class="form-field">
+					<label for="bjcc_enabled"><?php esc_html_e( 'Enable child codes', 'bjcc' ); ?></label>
+					<input type="checkbox" id="bjcc_enabled" name="bjcc[enabled]" value="yes" <?php checked( $s['enabled'], 'yes' ); ?> />
+					<span class="description"><?php esc_html_e( 'Once codes exist, the base code alone no longer works; only full child codes are accepted.', 'bjcc' ); ?></span>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_position"><?php esc_html_e( 'Code format', 'bjcc' ); ?></label>
+					<select id="bjcc_position" name="bjcc[position]">
+						<option value="suffix" <?php selected( $s['position'], 'suffix' ); ?>>A1B2-1234567 (suffix)</option>
+						<option value="prefix" <?php selected( $s['position'], 'prefix' ); ?>>1234567-A1B2 (prefix)</option>
+						<option value="independent" <?php selected( $s['position'], 'independent' ); ?>>1234567 (independent)</option>
+					</select>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_separator"><?php esc_html_e( 'Separator', 'bjcc' ); ?></label>
+					<select id="bjcc_separator" name="bjcc[separator]">
+						<option value="-" <?php selected( $s['separator'], '-' ); ?>>- (hyphen)</option>
+						<option value="_" <?php selected( $s['separator'], '_' ); ?>>_ (underscore)</option>
+						<option value="." <?php selected( $s['separator'], '.' ); ?>>. (dot)</option>
+						<option value="" <?php selected( $s['separator'], '' ); ?>><?php esc_html_e( 'Gapless', 'bjcc' ); ?></option>
+					</select>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_length"><?php esc_html_e( 'Child code length', 'bjcc' ); ?></label>
+					<input type="number" id="bjcc_length" name="bjcc[length]" min="4" max="32" value="<?php echo esc_attr( $s['length'] ); ?>" style="width:80px" />
+				</p>
+				<p class="form-field">
+					<label for="bjcc_charset"><?php esc_html_e( 'Characters', 'bjcc' ); ?></label>
+					<select id="bjcc_charset" name="bjcc[charset]">
+						<option value="alnum" <?php selected( $s['charset'], 'alnum' ); ?>><?php esc_html_e( 'Letters + digits (no 0/O/1/I)', 'bjcc' ); ?></option>
+						<option value="numeric" <?php selected( $s['charset'], 'numeric' ); ?>><?php esc_html_e( 'Digits only', 'bjcc' ); ?></option>
+						<option value="alpha" <?php selected( $s['charset'], 'alpha' ); ?>><?php esc_html_e( 'Letters only', 'bjcc' ); ?></option>
+						<option value="hex" <?php selected( $s['charset'], 'hex' ); ?>><?php esc_html_e( 'Hexadecimal', 'bjcc' ); ?></option>
+					</select>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_default_uses"><?php esc_html_e( 'Uses per child code', 'bjcc' ); ?></label>
+					<input type="number" id="bjcc_default_uses" name="bjcc[default_uses]" min="1" value="<?php echo esc_attr( $s['default_uses'] ); ?>" style="width:80px" />
+					<span class="description"><?php esc_html_e( 'Applies to newly generated codes.', 'bjcc' ); ?></span>
+				</p>
+			</div>
+			<div class="options_group">
+				<p class="form-field">
+					<label for="bjcc_mode"><?php esc_html_e( 'Code purpose', 'bjcc' ); ?></label>
+					<select id="bjcc_mode" name="bjcc[mode]">
+						<option value="discount" <?php selected( $s['mode'], 'discount' ); ?>><?php esc_html_e( 'Checkout discount', 'bjcc' ); ?></option>
+						<option value="discount_points" <?php selected( $s['mode'], 'discount_points' ); ?>><?php esc_html_e( 'Checkout discount + myCRED points', 'bjcc' ); ?></option>
+						<option value="points_only" <?php selected( $s['mode'], 'points_only' ); ?>><?php esc_html_e( 'myCRED points only (shortcode [bjcc_redeem])', 'bjcc' ); ?></option>
+						<option value="access_only" <?php selected( $s['mode'], 'access_only' ); ?>><?php esc_html_e( 'Content access only', 'bjcc' ); ?></option>
+					</select>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_points_type"><?php esc_html_e( 'myCRED points type', 'bjcc' ); ?></label>
+					<select id="bjcc_points_type" name="bjcc[points_type]">
+						<?php if ( ! $types ) : ?>
+							<option value=""><?php esc_html_e( 'myCRED not active', 'bjcc' ); ?></option>
+						<?php else : ?>
+							<?php foreach ( $types as $key => $label ) : ?>
+								<option value="<?php echo esc_attr( $key ); ?>" <?php selected( $s['points_type'], $key ); ?>><?php echo esc_html( $label ); ?></option>
+							<?php endforeach; ?>
+						<?php endif; ?>
+					</select>
+				</p>
+				<p class="form-field">
+					<label for="bjcc_points_amount"><?php esc_html_e( 'Points per use', 'bjcc' ); ?></label>
+					<input type="number" step="any" id="bjcc_points_amount" name="bjcc[points_amount]" value="<?php echo esc_attr( $s['points_amount'] ); ?>" style="width:120px" />
+					<span class="description"><?php esc_html_e( 'Positive credits, negative debits. 0 disables points.', 'bjcc' ); ?></span>
+				</p>
+			</div>
+			<div class="options_group">
+				<p class="form-field">
+					<label for="bjcc_gated_ids"><?php esc_html_e( 'Gated content', 'bjcc' ); ?></label>
+					<textarea id="bjcc_gated_ids" name="bjcc[gated_ids]" rows="3" style="width:50%" placeholder="<?php esc_attr_e( 'Post/page IDs or URLs, separated by commas or new lines', 'bjcc' ); ?>"><?php echo esc_textarea( $s['gated_ids'] ); ?></textarea>
+				</p>
+				<?php
+				$titles = array();
+				foreach ( self::parse_ids( $s['gated_ids'] ) as $gid ) {
+					$titles[] = '#' . $gid . ' ' . get_the_title( $gid );
+				}
+				if ( $titles ) {
+					echo '<p class="form-field"><label></label><span class="description">' . esc_html( implode( ' | ', $titles ) ) . '</span></p>';
+				}
+				?>
+				<p class="form-field">
+					<label for="bjcc_gate_days"><?php esc_html_e( 'Access duration (days)', 'bjcc' ); ?></label>
+					<input type="number" id="bjcc_gate_days" name="bjcc[gate_days]" min="1" value="<?php echo esc_attr( $s['gate_days'] ); ?>" style="width:100px" />
+				</p>
+			</div>
+			<div class="options_group">
+				<p class="form-field">
+					<label for="bjcc_qty"><?php esc_html_e( 'Generate codes', 'bjcc' ); ?></label>
+					<input type="number" id="bjcc_qty" min="1" max="<?php echo (int) self::MAX_BATCH; ?>" value="100" style="width:100px" />
+					<button type="button" class="button button-primary" id="bjcc_generate"><?php esc_html_e( 'Generate', 'bjcc' ); ?></button>
+					<span id="bjcc_result" style="margin-left:10px"></span>
+				</p>
+				<p class="form-field">
+					<label><?php esc_html_e( 'Statistics', 'bjcc' ); ?></label>
+					<span id="bjcc_stats">
+					<?php
+					if ( $st ) {
+						printf(
+							/* translators: 1 total, 2 active, 3 disabled, 4 exhausted, 5 redemptions */
+							esc_html__( 'Total %1$d | Active %2$d | Disabled %3$d | Fully used %4$d | Redemptions %5$d', 'bjcc' ),
+							(int) $st->total,
+							(int) $st->active,
+							(int) $st->disabled,
+							(int) $st->exhausted,
+							(int) $st->uses
+						);
+					} else {
+						esc_html_e( 'Database unavailable.', 'bjcc' );
+					}
+					?>
+					</span>
+				</p>
+				<p class="form-field">
+					<label><?php esc_html_e( 'Export', 'bjcc' ); ?></label>
+					<a class="button" href="<?php echo esc_url( self::export_url( $id, array( 'scope' => 'all', 'format' => 'csv' ) ) ); ?>"><?php esc_html_e( 'All codes (CSV)', 'bjcc' ); ?></a>
+					<a class="button" href="<?php echo esc_url( self::export_url( $id, array( 'scope' => 'unused', 'format' => 'csv' ) ) ); ?>"><?php esc_html_e( 'Unused codes (CSV)', 'bjcc' ); ?></a>
+					<a class="button" href="<?php echo esc_url( self::export_url( $id, array( 'scope' => 'unused', 'format' => 'txt' ) ) ); ?>"><?php esc_html_e( 'Unused codes (TXT)', 'bjcc' ); ?></a>
+				</p>
+				<?php
+				$db = self::db();
+				if ( ! self::$db_error ) {
+					$batches = $db->get_results( $db->prepare( 'SELECT id, qty, created_at FROM ' . self::t( 'batches' ) . ' WHERE coupon_id = %d ORDER BY id DESC LIMIT 10', $id ) );
+					if ( $batches ) {
+						echo '<p class="form-field"><label>' . esc_html__( 'Recent batches', 'bjcc' ) . '</label><span>';
+						foreach ( $batches as $b ) {
+							printf(
+								'#%d (%d codes, %s UTC) <a href="%s">CSV</a><br />',
+								(int) $b->id,
+								(int) $b->qty,
+								esc_html( $b->created_at ),
+								esc_url( self::export_url( $id, array( 'batch' => $b->id, 'scope' => 'all', 'format' => 'csv' ) ) )
+							);
+						}
+						echo '</span></p>';
+					}
+				}
+				?>
+			</div>
+			<script>
+			(function(){
+				var btn=document.getElementById('bjcc_generate');
+				if(!btn){return;}
+				btn.addEventListener('click',function(){
+					var out=document.getElementById('bjcc_result');
+					var fd=new FormData();
+					fd.append('action','bjcc_generate');
+					fd.append('_wpnonce','<?php echo esc_js( wp_create_nonce( 'bjcc_admin' ) ); ?>');
+					fd.append('coupon_id','<?php echo (int) $id; ?>');
+					fd.append('qty',document.getElementById('bjcc_qty').value);
+					var t=document.getElementById('title');
+					fd.append('parent_code',t?t.value:'');
+					var en=document.getElementById('bjcc_enabled');
+					document.querySelectorAll('#bjcc_coupon_data [name^="bjcc["]').forEach(function(el){
+						if(el.type==='checkbox'&&!el.checked){return;}
+						fd.append(el.name,el.value);
+					});
+					if(en&&!en.checked){out.textContent='<?php echo esc_js( __( 'Tick "Enable child codes" first.', 'bjcc' ) ); ?>';return;}
+					btn.disabled=true;out.textContent='<?php echo esc_js( __( 'Generating...', 'bjcc' ) ); ?>';
+					fetch(ajaxurl,{method:'POST',credentials:'same-origin',body:fd}).then(function(r){return r.json();}).then(function(j){
+						btn.disabled=false;
+						out.textContent=(j.data&&j.data.message)?j.data.message:'';
+						if(j.success&&j.data.stats){document.getElementById('bjcc_stats').textContent=j.data.stats;}
+					}).catch(function(){btn.disabled=false;out.textContent='<?php echo esc_js( __( 'Request failed.', 'bjcc' ) ); ?>';});
+				});
+			})();
+			</script>
+		</div>
+		<?php
+	}
+
+	public static function save_coupon( $post_id, $coupon ) {
+		if ( ! isset( $_POST['bjcc_meta_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['bjcc_meta_nonce'] ) ), 'bjcc_meta' ) ) {
+			return;
+		}
+		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+			return;
+		}
+		$raw = isset( $_POST['bjcc'] ) && is_array( $_POST['bjcc'] ) ? wp_unslash( $_POST['bjcc'] ) : array();
+		self::save_settings( (int) $post_id, $raw );
+		unset( self::$locked[ (int) $post_id ] );
+	}
+
+	public static function ajax_generate() {
+		check_ajax_referer( 'bjcc_admin' );
+		$cid = absint( $_POST['coupon_id'] ?? 0 );
+		if ( ! $cid || 'shop_coupon' !== get_post_type( $cid ) || ! current_user_can( 'edit_post', $cid ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied.', 'bjcc' ) ), 403 );
+		}
+		$raw = isset( $_POST['bjcc'] ) && is_array( $_POST['bjcc'] ) ? wp_unslash( $_POST['bjcc'] ) : array();
+		self::save_settings( $cid, $raw );
+
+		$code = wc_format_coupon_code( sanitize_text_field( wp_unslash( $_POST['parent_code'] ?? '' ) ) );
+		if ( '' === $code ) {
+			$code = ( new WC_Coupon( $cid ) )->get_code();
+		}
+		$res = self::generate( $cid, absint( $_POST['qty'] ?? 0 ), $code, get_current_user_id() );
+		if ( is_wp_error( $res ) ) {
+			wp_send_json_error( array( 'message' => $res->get_error_message() ) );
+		}
+		$st = self::stats( $cid );
+		wp_send_json_success(
+			array(
+				'message' => sprintf( __( 'Batch #%1$d created with %2$d codes. Publish/Update the coupon to activate it.', 'bjcc' ), $res['batch'], $res['made'] ),
+				'stats'   => $st ? sprintf( 'Total %d | Active %d | Disabled %d | Fully used %d | Redemptions %d', $st->total, $st->active, $st->disabled, $st->exhausted, $st->uses ) : '',
+			)
+		);
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Export
+	 * ------------------------------------------------------------------ */
+
+	public static function handle_export() {
+		if ( ! current_user_can( 'manage_woocommerce'
 
 <<STOP PERPLEXITY-1>>
+
+<<START PERPLEXITY-2>>
+
+NULL
+
+<<STOP PERPLEXITY-2>>
 
 <<START ANTIGRAVITY-1>>
 
