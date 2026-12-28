@@ -11219,9 +11219,827 @@ final class BJCC {
 
 <<START PERPLEXITY-2>>
 
-NULL
+I couldn't retrieve either file. Fetching both the platform-responses file and `db_helpers.php` failed. I also had no way to browse the WooCommerce and myCRED repositories. So I haven't merged the other platforms' suggestions, and the database connection is a best-effort fallback. I've marked the spots to check below.
+
+## Design decisions
+
+- **One row per child code, not one row per parent coupon.** A single-row blob can't be updated atomically. Two checkouts using the same code at once would both pass the "is it in the field" check. Checking and counting repeats inside a text field also slows down as the field grows. Indexed rows with a `UNIQUE(code)` key give instant lookups. They also allow a one-statement atomic claim (`UPDATE … WHERE uses_count < uses_allowed`) and per-code attributes. At 10k–100k codes a month this is a small table. Millions of rows are still fine with that index.
+- **Child codes become virtual copies of the parent.** The plugin hooks `woocommerce_get_shop_coupon_data` and returns the parent's properties for a child code. This gives checkout the same discount, restrictions and expiry as the parent.
+- **The parent code is blocked on its own.** The plugin refuses the parent code whenever child codes are enabled and exist.
+- **Redemption is tied to the order.** A child code is claimed when the order is placed. It is released if the order is cancelled or fails, and claimed again if the order is revived.
+- **The database connection** tries a filter first. If no filter is set, it includes `shared/db_helpers.php` and looks for a few likely helper names. Failing that, it connects to `koware_iapd` with WordPress's own credentials. Replace `ccc_db()` if your helper uses a different function name.
+
+## The plugin
+
+Save it as `wp-content/mu-plugins/wc-coupon-child-codes.php`.
+
+```php
+<?php
+/**
+ * Plugin Name: WC Coupon Child Codes (MU)
+ * Description: Generates unique child codes per WooCommerce coupon, with CSV export, myCRED points, a points-redeem shortcode and content gating. Child codes live in the koware_iapd database.
+ * Version: 1.0.0
+ * Author: Buzzjuice
+ */
+
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+final class CCC_Child_Codes {
+
+	const DB_NAME   = 'koware_iapd';
+	const T_CODES   = 'iapd_coupon_child_codes';
+	const T_LOG     = 'iapd_coupon_child_log';
+	const VERSION   = '1.0.0';
+	const COOKIE    = 'ccc_gate';
+	const ALPHA     = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+	private static $db = null;
+	private static $virtual = array(); // lowercase child code => row
+	private static $cache   = array();
+	private static $gate_msg = '';
+
+	/* ---------------------------------------------------------------- boot */
+
+	public static function init() {
+		add_action( 'init', array( __CLASS__, 'maybe_install' ), 5 );
+
+		// Coupon admin UI.
+		add_filter( 'woocommerce_coupon_data_tabs', array( __CLASS__, 'coupon_tab' ) );
+		add_action( 'woocommerce_coupon_data_panels', array( __CLASS__, 'coupon_panel' ), 20, 2 );
+		add_action( 'woocommerce_process_shop_coupon_meta', array( __CLASS__, 'save_coupon_meta' ), 20, 2 );
+		add_action( 'admin_head', array( __CLASS__, 'admin_css' ) );
+		add_action( 'wp_ajax_ccc_generate', array( __CLASS__, 'ajax_generate' ) );
+		add_action( 'wp_ajax_ccc_disable', array( __CLASS__, 'ajax_disable' ) );
+		add_action( 'admin_post_ccc_export', array( __CLASS__, 'export_csv' ) );
+		add_action( 'admin_menu', array( __CLASS__, 'admin_menu' ), 999 );
+
+		// Checkout behaviour.
+		add_filter( 'woocommerce_get_shop_coupon_data', array( __CLASS__, 'virtual_coupon' ), 10, 2 );
+		add_filter( 'woocommerce_coupon_is_valid', array( __CLASS__, 'validate' ), 10, 2 );
+		add_action( 'woocommerce_checkout_order_processed', array( __CLASS__, 'on_order_created' ), 10, 1 );
+		add_action( 'woocommerce_store_api_checkout_order_processed', array( __CLASS__, 'on_order_created_obj' ), 10, 1 );
+		add_action( 'woocommerce_order_status_changed', array( __CLASS__, 'on_status_changed' ), 10, 3 );
+
+		// Points redeem shortcode and gate.
+		add_shortcode( 'ccc_redeem', array( __CLASS__, 'shortcode_redeem' ) );
+		add_action( 'template_redirect', array( __CLASS__, 'handle_front_post' ), 1 );
+		add_filter( 'the_content', array( __CLASS__, 'gate_content' ), 1 );
+		add_filter( 'get_the_excerpt', array( __CLASS__, 'gate_excerpt' ), 1, 2 );
+	}
+
+	/* ------------------------------------------------------------ database */
+
+	public static function db() {
+		if ( self::$db ) { return self::$db; }
+		global $wpdb;
+		$conn = apply_filters( 'ccc_db_connection', null );
+		if ( $conn instanceof wpdb ) { self::$db = $conn; return $conn; }
+
+		$helper = ABSPATH . 'shared/db_helpers.php';
+		if ( ! file_exists( $helper ) ) { $helper = dirname( ABSPATH ) . '/shared/db_helpers.php'; }
+		if ( file_exists( $helper ) ) {
+			require_once $helper;
+			foreach ( array( 'get_iapd_wpdb', 'koware_iapd_db', 'get_koware_iapd_db', 'iapd_db', 'get_iapd_db' ) as $fn ) {
+				if ( function_exists( $fn ) ) {
+					$r = call_user_func( $fn );
+					if ( $r instanceof wpdb ) { self::$db = $r; return $r; }
+				}
+			}
+		}
+		$conn = new wpdb( DB_USER, DB_PASSWORD, self::DB_NAME, DB_HOST );
+		$conn->suppress_errors( true );
+		self::$db = $conn;
+		return $conn;
+	}
+
+	private static function t( $name ) { return '`' . self::DB_NAME . '`.`' . $name . '`'; }
+
+	public static function maybe_install() {
+		if ( get_option( 'ccc_db_version' ) === self::VERSION ) { return; }
+		$db = self::db();
+		$charset = 'utf8mb4';
+		$db->query( 'CREATE TABLE IF NOT EXISTS ' . self::t( self::T_CODES ) . " (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			coupon_id BIGINT UNSIGNED NOT NULL,
+			code VARCHAR(100) CHARACTER SET $charset COLLATE utf8mb4_general_ci NOT NULL,
+			status VARCHAR(10) NOT NULL DEFAULT 'active',
+			uses_allowed INT UNSIGNED NOT NULL DEFAULT 1,
+			uses_count INT UNSIGNED NOT NULL DEFAULT 0,
+			batch VARCHAR(32) NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL,
+			last_used_at DATETIME NULL,
+			last_used_by BIGINT UNSIGNED NULL,
+			PRIMARY KEY (id),
+			UNIQUE KEY code (code),
+			KEY coupon_status (coupon_id, status),
+			KEY coupon_batch (coupon_id, batch)
+		) ENGINE=InnoDB DEFAULT CHARSET=$charset" );
+		$db->query( 'CREATE TABLE IF NOT EXISTS ' . self::t( self::T_LOG ) . " (
+			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+			child_id BIGINT UNSIGNED NOT NULL,
+			coupon_id BIGINT UNSIGNED NOT NULL,
+			code VARCHAR(100) NOT NULL,
+			user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			order_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			context VARCHAR(20) NOT NULL,
+			created_at DATETIME NOT NULL,
+			PRIMARY KEY (id),
+			KEY child_id (child_id),
+			KEY coupon_id (coupon_id),
+			KEY order_id (order_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=$charset" );
+		update_option( 'ccc_db_version', self::VERSION, false );
+	}
+
+	/* --------------------------------------------------------------- utils */
+
+	private static function now() { return gmdate( 'Y-m-d H:i:s' ); }
+
+	private static function norm( $code ) { return strtoupper( trim( (string) $code ) ); }
+
+	private static function opt( $coupon_id, $key, $default = '' ) {
+		$v = get_post_meta( $coupon_id, '_ccc_' . $key, true );
+		return ( '' === $v || false === $v ) ? $default : $v;
+	}
+
+	public static function enabled( $coupon_id ) { return 'yes' === self::opt( $coupon_id, 'enabled', 'no' ); }
+
+	public static function find( $code ) {
+		$code = self::norm( $code );
+		if ( '' === $code ) { return null; }
+		if ( array_key_exists( $code, self::$cache ) ) { return self::$cache[ $code ]; }
+		$db  = self::db();
+		$row = $db->get_row( $db->prepare( 'SELECT * FROM ' . self::t( self::T_CODES ) . ' WHERE code = %s LIMIT 1', $code ) );
+		self::$cache[ $code ] = $row ? $row : null;
+		return self::$cache[ $code ];
+	}
+
+	private static function flush_cache() { self::$cache = array(); }
+
+	private static function counts( $coupon_id ) {
+		$db = self::db();
+		$r  = $db->get_row( $db->prepare(
+			'SELECT COUNT(*) total, SUM(status="active") active, SUM(status="disabled") disabled,
+			 SUM(uses_count>=uses_allowed) exhausted, COALESCE(SUM(uses_count),0) used
+			 FROM ' . self::t( self::T_CODES ) . ' WHERE coupon_id = %d', $coupon_id ) );
+		return array(
+			'total' => (int) ( $r->total ?? 0 ), 'active' => (int) ( $r->active ?? 0 ),
+			'disabled' => (int) ( $r->disabled ?? 0 ), 'exhausted' => (int) ( $r->exhausted ?? 0 ),
+			'used' => (int) ( $r->used ?? 0 ),
+		);
+	}
+
+	/* ----------------------------------------------------------- admin: UI */
+
+	public static function coupon_tab( $tabs ) {
+		$tabs['ccc_child_codes'] = array(
+			'label'  => __( 'Child Codes', 'ccc' ),
+			'target' => 'ccc_child_codes_panel',
+			'class'  => 'ccc_child_codes_tab',
+		);
+		return $tabs;
+	}
+
+	public static function admin_css() {
+		echo '<style>#woocommerce-coupon-data ul.wc-tabs li.ccc_child_codes_tab a::before{content:"\f163";}
+		#ccc_child_codes_panel .ccc-box{margin:10px 12px;padding:10px;background:#f6f7f7;border:1px solid #dcdcde}
+		#ccc_child_codes_panel .ccc-stat{display:inline-block;margin-right:18px}</style>';
+	}
+
+	public static function coupon_panel() {
+		global $post;
+		$id = $post ? (int) $post->ID : 0;
+		$o  = function ( $k, $d = '' ) use ( $id ) { return self::opt( $id, $k, $d ); };
+		$types = self::mycred_types();
+		$gated = (array) get_post_meta( $id, '_ccc_gate_ids', true );
+		$gated = array_filter( array_map( 'absint', $gated ) );
+		$stats = $id ? self::counts( $id ) : array( 'total' => 0, 'active' => 0, 'disabled' => 0, 'exhausted' => 0, 'used' => 0 );
+		wp_nonce_field( 'ccc_save_' . $id, 'ccc_nonce' );
+		?>
+		<div id="ccc_child_codes_panel" class="panel woocommerce_options_panel" data-coupon="<?php echo esc_attr( $id ); ?>">
+			<div class="options_group">
+				<?php
+				woocommerce_wp_checkbox( array( 'id' => '_ccc_enabled', 'label' => __( 'Enable child codes', 'ccc' ),
+					'description' => __( 'When enabled and codes exist, the parent code alone is rejected; only full child codes work.', 'ccc' ),
+					'value' => $o( 'enabled', 'no' ) ) );
+				woocommerce_wp_select( array( 'id' => '_ccc_position', 'label' => __( 'Child code position', 'ccc' ),
+					'options' => array( 'suffix' => 'Suffix (A1B2-1234567)', 'prefix' => 'Prefix (1234567-A1B2)', 'independent' => 'Independent (1234567)' ),
+					'value' => $o( 'position', 'suffix' ) ) );
+				woocommerce_wp_text_input( array( 'id' => '_ccc_length', 'label' => __( 'Random part length', 'ccc' ), 'type' => 'number',
+					'custom_attributes' => array( 'min' => 4, 'max' => 32 ), 'value' => $o( 'length', 7 ) ) );
+				woocommerce_wp_text_input( array( 'id' => '_ccc_separator', 'label' => __( 'Separator', 'ccc' ), 'value' => $o( 'separator', '-' ),
+					'description' => __( 'Used between parent code and random part.', 'ccc' ) ) );
+				woocommerce_wp_checkbox( array( 'id' => '_ccc_gapless', 'label' => __( 'Gapless', 'ccc' ),
+					'description' => __( 'Ignore the separator (A1B21234567).', 'ccc' ), 'value' => $o( 'gapless', 'no' ) ) );
+				woocommerce_wp_select( array( 'id' => '_ccc_charset', 'label' => __( 'Characters', 'ccc' ),
+					'options' => array( 'alnum' => 'Letters and digits (no look-alikes)', 'numeric' => 'Digits only' ), 'value' => $o( 'charset', 'alnum' ) ) );
+				woocommerce_wp_text_input( array( 'id' => '_ccc_uses', 'label' => __( 'Uses per child code', 'ccc' ), 'type' => 'number',
+					'custom_attributes' => array( 'min' => 1 ), 'value' => $o( 'uses', 1 ) ) );
+				?>
+			</div>
+			<div class="options_group">
+				<?php
+				if ( $types ) {
+					woocommerce_wp_select( array( 'id' => '_ccc_mycred_type', 'label' => __( 'myCRED points type', 'ccc' ),
+						'options' => array( '' => __( '— None —', 'ccc' ) ) + $types, 'value' => $o( 'mycred_type', '' ) ) );
+					woocommerce_wp_text_input( array( 'id' => '_ccc_mycred_amount', 'label' => __( 'Points (+ credit / − debit)', 'ccc' ),
+						'type' => 'number', 'custom_attributes' => array( 'step' => 'any' ), 'value' => $o( 'mycred_amount', 0 ) ) );
+					woocommerce_wp_checkbox( array( 'id' => '_ccc_mycred_only', 'label' => __( 'Points-only', 'ccc' ),
+						'description' => __( 'Redeemable only through the [ccc_redeem] shortcode, not at checkout.', 'ccc' ), 'value' => $o( 'mycred_only', 'no' ) ) );
+				} else {
+					echo '<p class="form-field"><em>' . esc_html__( 'myCRED is not active; points options are hidden.', 'ccc' ) . '</em></p>';
+				}
+				?>
+			</div>
+			<div class="options_group">
+				<p class="form-field">
+					<label for="ccc_gate_ids"><?php esc_html_e( 'Gated content', 'ccc' ); ?></label>
+					<select id="ccc_gate_ids" name="_ccc_gate_ids[]" multiple style="width:50%;height:150px;">
+						<?php
+						$posts = get_posts( array( 'post_type' => array_diff( get_post_types( array( 'public' => true ) ), array( 'attachment', 'product' ) ),
+							'post_status' => 'publish', 'numberposts' => 500, 'orderby' => 'title', 'order' => 'ASC' ) );
+						foreach ( $posts as $p ) {
+							printf( '<option value="%d"%s>%s (%s #%d)</option>', $p->ID, selected( in_array( $p->ID, $gated, true ), true, false ),
+								esc_html( $p->post_title ?: '(no title)' ), esc_html( $p->post_type ), $p->ID );
+						}
+						?>
+					</select>
+					<span class="description"><?php esc_html_e( 'Visitors must enter a valid child code to view these items. Entering a code uses one of its uses.', 'ccc' ); ?></span>
+				</p>
+				<?php woocommerce_wp_text_input( array( 'id' => '_ccc_gate_extra', 'label' => __( 'Extra IDs', 'ccc' ), 'value' => '',
+					'description' => __( 'Comma-separated post IDs not in the list above.', 'ccc' ) ) ); ?>
+			</div>
+			<div class="ccc-box">
+				<strong><?php esc_html_e( 'Generate codes', 'ccc' ); ?></strong><br>
+				<?php if ( ! $id || 'auto-draft' === get_post_status( $id ) ) : ?>
+					<em><?php esc_html_e( 'Enter a coupon code and save the coupon first.', 'ccc' ); ?></em>
+				<?php else : ?>
+					<p>
+						<label><?php esc_html_e( 'How many:', 'ccc' ); ?>
+							<input type="number" id="ccc_count" value="100" min="1" max="100000" style="width:100px"></label>
+						<button type="button" class="button button-primary" id="ccc_generate"><?php esc_html_e( 'Generate using the settings above', 'ccc' ); ?></button>
+						<span id="ccc_msg"></span>
+					</p>
+					<p class="ccc-stats">
+						<?php foreach ( array( 'total' => 'Total', 'active' => 'Active', 'used' => 'Redemptions', 'exhausted' => 'Exhausted', 'disabled' => 'Disabled' ) as $k => $l ) : ?>
+							<span class="ccc-stat"><?php echo esc_html( $l ); ?>: <strong data-s="<?php echo esc_attr( $k ); ?>"><?php echo (int) $stats[ $k ]; ?></strong></span>
+						<?php endforeach; ?>
+					</p>
+					<p>
+						<a class="button" href="<?php echo esc_url( self::export_url( $id ) ); ?>"><?php esc_html_e( 'Export active codes (CSV)', 'ccc' ); ?></a>
+						<a class="button" href="<?php echo esc_url( self::export_url( $id, array( 'status' => 'all' ) ) ); ?>"><?php esc_html_e( 'Export all codes', 'ccc' ); ?></a>
+					</p>
+					<p>
+						<input type="text" id="ccc_disable_code" placeholder="<?php esc_attr_e( 'Code to disable / enable', 'ccc' ); ?>">
+						<button type="button" class="button" id="ccc_disable" data-do="disable"><?php esc_html_e( 'Disable', 'ccc' ); ?></button>
+						<button type="button" class="button" id="ccc_enable" data-do="enable"><?php esc_html_e( 'Enable', 'ccc' ); ?></button>
+						<button type="button" class="button" id="ccc_disable_all" data-do="disable_all"><?php esc_html_e( 'Disable all unused', 'ccc' ); ?></button>
+					</p>
+				<?php endif; ?>
+			</div>
+			<script>
+			jQuery(function($){
+				var $p=$('#ccc_child_codes_panel'), id=$p.data('coupon'), nonce=<?php echo wp_json_encode( wp_create_nonce( 'ccc_ajax' ) ); ?>;
+				function paint(s){ if(!s) return; $.each(s,function(k,v){ $p.find('[data-s="'+k+'"]').text(v); }); }
+				$('#ccc_generate').on('click',function(){
+					var $b=$(this).prop('disabled',true); $('#ccc_msg').text('Generating…');
+					$.post(ajaxurl,{action:'ccc_generate',nonce:nonce,coupon_id:id,count:$('#ccc_count').val(),
+						position:$('#_ccc_position').val(),length:$('#_ccc_length').val(),separator:$('#_ccc_separator').val(),
+						gapless:$('#_ccc_gapless').is(':checked')?'yes':'no',charset:$('#_ccc_charset').val(),uses:$('#_ccc_uses').val()
+					}).done(function(r){ $('#ccc_msg').text(r.data.message); if(r.success){ paint(r.data.stats); $('#_ccc_enabled').prop('checked',true);} })
+					.fail(function(){ $('#ccc_msg').text('Request failed.'); }).always(function(){ $b.prop('disabled',false); });
+				});
+				$p.on('click','[data-do]',function(){
+					$.post(ajaxurl,{action:'ccc_disable',nonce:nonce,coupon_id:id,do:$(this).data('do'),code:$('#ccc_disable_code').val()})
+					.done(function(r){ $('#ccc_msg').text(r.data.message); if(r.success){ paint(r.data.stats);} });
+				});
+			});
+			</script>
+		</div>
+		<?php
+	}
+
+	public static function save_coupon_meta( $post_id, $post ) {
+		if ( empty( $_POST['ccc_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['ccc_nonce'] ) ), 'ccc_save_' . $post_id ) ) { return; }
+		if ( ! current_user_can( 'edit_shop_coupon', $post_id ) ) { return; }
+		$p = wp_unslash( $_POST );
+		update_post_meta( $post_id, '_ccc_enabled', isset( $p['_ccc_enabled'] ) ? 'yes' : 'no' );
+		update_post_meta( $post_id, '_ccc_gapless', isset( $p['_ccc_gapless'] ) ? 'yes' : 'no' );
+		update_post_meta( $post_id, '_ccc_mycred_only', isset( $p['_ccc_mycred_only'] ) ? 'yes' : 'no' );
+		$pos = $p['_ccc_position'] ?? 'suffix';
+		update_post_meta( $post_id, '_ccc_position', in_array( $pos, array( 'suffix', 'prefix', 'independent' ), true ) ? $pos : 'suffix' );
+		update_post_meta( $post_id, '_ccc_length', max( 4, min( 32, absint( $p['_ccc_length'] ?? 7 ) ) ) );
+		update_post_meta( $post_id, '_ccc_separator', self::clean_sep( $p['_ccc_separator'] ?? '-' ) );
+		update_post_meta( $post_id, '_ccc_charset', ( $p['_ccc_charset'] ?? '' ) === 'numeric' ? 'numeric' : 'alnum' );
+		update_post_meta( $post_id, '_ccc_uses', max( 1, absint( $p['_ccc_uses'] ?? 1 ) ) );
+		update_post_meta( $post_id, '_ccc_mycred_type', sanitize_key( $p['_ccc_mycred_type'] ?? '' ) );
+		update_post_meta( $post_id, '_ccc_mycred_amount', (float) ( $p['_ccc_mycred_amount'] ?? 0 ) );
+
+		$ids = array_map( 'absint', (array) ( $p['_ccc_gate_ids'] ?? array() ) );
+		if ( ! empty( $p['_ccc_gate_extra'] ) ) {
+			$ids = array_merge( $ids, array_map( 'absint', explode( ',', $p['_ccc_gate_extra'] ) ) );
+		}
+		$ids = array_values( array_unique( array_filter( $ids ) ) );
+		update_post_meta( $post_id, '_ccc_gate_ids', $ids );
+		self::rebuild_gate_map();
+
+		// Keep existing unused child rows in sync with the "uses" setting only for newly generated codes (existing rows unchanged).
+	}
+
+	private static function clean_sep( $s ) {
+		return substr( preg_replace( '/[^A-Za-z0-9_\-\.]/', '', (string) $s ), 0, 3 );
+	}
+
+	private static function rebuild_gate_map() {
+		global $wpdb;
+		$rows = $wpdb->get_results( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_ccc_gate_ids'" );
+		$map  = array();
+		foreach ( $rows as $r ) {
+			if ( ! self::enabled( (int) $r->post_id ) ) { continue; }
+			foreach ( (array) maybe_unserialize( $r->meta_value ) as $pid ) { $map[ (int) $pid ][] = (int) $r->post_id; }
+		}
+		update_option( 'ccc_gate_map', $map, false );
+	}
+
+	/* ------------------------------------------------------ generate / ajax */
+
+	public static function ajax_generate() {
+		check_ajax_referer( 'ccc_ajax', 'nonce' );
+		$cid = absint( $_POST['coupon_id'] ?? 0 );
+		if ( ! $cid || 'shop_coupon' !== get_post_type( $cid ) || ! current_user_can( 'edit_shop_coupon', $cid ) ) {
+			wp_send_json_error( array( 'message' => 'Not permitted.' ) );
+		}
+		$p = wp_unslash( $_POST );
+		$o = array(
+			'position'  => in_array( $p['position'] ?? '', array( 'suffix', 'prefix', 'independent' ), true ) ? $p['position'] : 'suffix',
+			'length'    => max( 4, min( 32, absint( $p['length'] ?? 7 ) ) ),
+			'separator' => self::clean_sep( $p['separator'] ?? '-' ),
+			'gapless'   => ( $p['gapless'] ?? 'no' ) === 'yes',
+			'charset'   => ( $p['charset'] ?? '' ) === 'numeric' ? 'numeric' : 'alnum',
+			'uses'      => max( 1, absint( $p['uses'] ?? 1 ) ),
+		);
+		$count = max( 1, min( 100000, absint( $p['count'] ?? 0 ) ) );
+		foreach ( $o as $k => $v ) { if ( 'gapless' !== $k ) { update_post_meta( $cid, '_ccc_' . ( 'separator' === $k ? 'separator' : $k ), $v ); } }
+		update_post_meta( $cid, '_ccc_gapless', $o['gapless'] ? 'yes' : 'no' );
+		update_post_meta( $cid, '_ccc_enabled', 'yes' );
+
+		$res = self::generate( $cid, $count, $o );
+		if ( is_wp_error( $res ) ) { wp_send_json_error( array( 'message' => $res->get_error_message() ) ); }
+		self::rebuild_gate_map();
+		wp_send_json_success( array(
+			'message' => sprintf( '%d codes generated (batch %s).', $res['inserted'], $res['batch'] ),
+			'stats'   => self::counts( $cid ),
+		) );
+	}
+
+	public static function generate( $coupon_id, $count, $o ) {
+		@set_time_limit( 0 );
+		$parent = strtoupper( get_the_title( $coupon_id ) );
+		if ( '' === $parent && 'independent' !== $o['position'] ) { return new WP_Error( 'ccc', 'The coupon needs a code.' ); }
+		$db     = self::db();
+		$table  = self::t( self::T_CODES );
+		$batch  = gmdate( 'ymdHis' ) . substr( bin2hex( random_bytes( 2 ) ), 0, 4 );
+		$alpha  = 'numeric' === $o['charset'] ? '0123456789' : self::ALPHA;
+		$max    = strlen( $alpha ) - 1;
+		$sep    = $o['gapless'] ? '' : $o['separator'];
+		$now    = self::now();
+		$inserted = 0;
+		$attempts = 0;
+
+		while ( $inserted < $count && $attempts < 50 ) {
+			$attempts++;
+			$need  = $count - $inserted;
+			$batch_codes = array();
+			while ( count( $batch_codes ) < $need && count( $batch_codes ) < 1000 ) {
+				$r = '';
+				for ( $i = 0; $i < $o['length']; $i++ ) { $r .= $alpha[ random_int( 0, $max ) ]; }
+				if ( 'prefix' === $o['position'] ) { $c = $r . $sep . $parent; }
+				elseif ( 'independent' === $o['position'] ) { $c = $r; }
+				else { $c = $parent . $sep . $r; }
+				if ( strlen( $c ) > 100 ) { return new WP_Error( 'ccc', 'Resulting code is too long.' ); }
+				$batch_codes[ $c ] = true;
+			}
+			$list = array_keys( $batch_codes );
+
+			// Drop codes colliding with real WooCommerce coupon codes.
+			global $wpdb;
+			$in  = implode( ',', array_fill( 0, count( $list ), '%s' ) );
+			$hit = $wpdb->get_col( $wpdb->prepare( "SELECT UPPER(post_title) FROM {$wpdb->posts} WHERE post_type='shop_coupon' AND post_title IN ($in)", $list ) );
+			if ( $hit ) { $list = array_values( array_diff( $list, $hit ) ); }
+			if ( ! $list ) { continue; }
+
+			$ph = array(); $vals = array();
+			foreach ( $list as $c ) {
+				$ph[]   = '(%d,%s,%d,%s,%s)';
+				array_push( $vals, $coupon_id, $c, $o['uses'], $batch, $now );
+			}
+			$sql = "INSERT IGNORE INTO $table (coupon_id, code, uses_allowed, batch, created_at) VALUES " . implode( ',', $ph );
+			$ok  = $db->query( $db->prepare( $sql, $vals ) );
+			if ( false === $ok ) { return new WP_Error( 'ccc', 'Database error: ' . $db->last_error ); }
+			$inserted += (int) $ok;
+		}
+		self::flush_cache();
+		if ( $inserted < $count ) { return new WP_Error( 'ccc', sprintf( 'Only %d of %d codes could be generated; increase the length.', $inserted, $count ) ); }
+		return array( 'inserted' => $inserted, 'batch' => $batch );
+	}
+
+	public static function ajax_disable() {
+		check_ajax_referer( 'ccc_ajax', 'nonce' );
+		$cid = absint( $_POST['coupon_id'] ?? 0 );
+		if ( ! $cid || ! current_user_can( 'edit_shop_coupon', $cid ) ) { wp_send_json_error( array( 'message' => 'Not permitted.' ) ); }
+		$db = self::db(); $t = self::t( self::T_CODES );
+		$do = sanitize_key( $_POST['do'] ?? '' );
+		$code = self::norm( wp_unslash( $_POST['code'] ?? '' ) );
+		if ( 'disable_all' === $do ) {
+			$n = $db->query( $db->prepare( "UPDATE $t SET status='disabled' WHERE coupon_id=%d AND status='active' AND uses_count=0", $cid ) );
+		} elseif ( in_array( $do, array( 'disable', 'enable' ), true ) && $code ) {
+			$n = $db->query( $db->prepare( "UPDATE $t SET status=%s WHERE coupon_id=%d AND code=%s", 'disable' === $do ? 'disabled' : 'active', $cid, $code ) );
+		} else { wp_send_json_error( array( 'message' => 'Enter a code.' ) ); }
+		self::flush_cache();
+		wp_send_json_success( array( 'message' => (int) $n . ' code(s) updated.', 'stats' => self::counts( $cid ) ) );
+	}
+
+	/* --------------------------------------------------------------- export */
+
+	public static function export_url( $coupon_id, $args = array() ) {
+		return wp_nonce_url( add_query_arg( array_merge( array( 'action' => 'ccc_export', 'coupon_id' => $coupon_id ), $args ), admin_url( 'admin-post.php' ) ), 'ccc_export_' . $coupon_id );
+	}
+
+	public static function export_csv() {
+		$cid = absint( $_GET['coupon_id'] ?? 0 );
+		check_admin_referer( 'ccc_export_' . $cid );
+		if ( ! $cid || ! current_user_can( 'edit_shop_coupon', $cid ) ) { wp_die( 'Not permitted.' ); }
+		$db = self::db(); $t = self::t( self::T_CODES );
+		$where = 'coupon_id = %d'; $args = array( $cid );
+		if ( ( $_GET['status'] ?? '' ) !== 'all' ) { $where .= " AND status='active' AND uses_count < uses_allowed"; }
+		if ( ! empty( $_GET['batch'] ) ) { $where .= ' AND batch = %s'; $args[] = sanitize_text_field( wp_unslash( $_GET['batch'] ) ); }
+		$fname = sanitize_file_name( 'child-codes-' . get_the_title( $cid ) . '-' . gmdate( 'Ymd-His' ) . '.csv' );
+		nocache_headers();
+		header( 'Content-Type: text/csv; charset=utf-8' );
+		header( 'Content-Disposition: attachment; filename="' . $fname . '"' );
+		$out = fopen( 'php://output', 'w' );
+		fwrite( $out, "\xEF\xBB\xBF" );
+		fputcsv( $out, array( 'serial', 'code', 'parent_coupon', 'uses_allowed', 'uses_count', 'status', 'batch', 'created_at' ) );
+		$parent = get_the_title( $cid );
+		$last = 0; $serial = 0;
+		do {
+			$rows = $db->get_results( $db->prepare( "SELECT * FROM $t WHERE $where AND id > %d ORDER BY id ASC LIMIT 5000", array_merge( $args, array( $last ) ) ) );
+			foreach ( $rows as $r ) {
+				fputcsv( $out, array( ++$serial, $r->code, $parent, $r->uses_allowed, $r->uses_count, $r->status, $r->batch, $r->created_at ) );
+				$last = (int) $r->id;
+			}
+			flush();
+		} while ( count( $rows ) === 5000 );
+		fclose( $out );
+		exit;
+	}
+
+	/* ---------------------------------------------------- Buzzjuice sub page */
+
+	public static function admin_menu() {
+		global $admin_page_hooks;
+		$parent = isset( $admin_page_hooks['buzzjuice'] ) ? 'buzzjuice' : 'woocommerce';
+		add_submenu_page( $parent, 'Child Codes', 'Child Codes', 'manage_woocommerce', 'buzzjuice-child-codes', array( __CLASS__, 'admin_page' ) );
+	}
+
+	public static function admin_page() {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) { return; }
+		$ids = get_posts( array( 'post_type' => 'shop_coupon', 'post_status' => 'any', 'numberposts' => -1, 'meta_key' => '_ccc_enabled', 'meta_value' => 'yes', 'fields' => 'ids' ) );
+		echo '<div class="wrap"><h1>Coupon Child Codes</h1><table class="widefat striped"><thead><tr><th>Coupon</th><th>Total</th><th>Active</th><th>Redemptions</th><th>Exhausted</th><th>Disabled</th><th>Actions</th></tr></thead><tbody>';
+		if ( ! $ids ) { echo '<tr><td colspan="7">No coupons use child codes yet. Edit a coupon and open its Child Codes tab.</td></tr>'; }
+		foreach ( $ids as $id ) {
+			$s = self::counts( $id );
+			printf( '<tr><td><a href="%s">%s</a></td><td>%d</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td><td><a class="button" href="%s">Export active</a> <a class="button" href="%s">Export all</a></td></tr>',
+				esc_url( get_edit_post_link( $id ) ), esc_html( get_the_title( $id ) ), $s['total'], $s['active'], $s['used'], $s['exhausted'], $s['disabled'],
+				esc_url( self::export_url( $id ) ), esc_url( self::export_url( $id, array( 'status' => 'all' ) ) ) );
+		}
+		echo '</tbody></table></div>';
+	}
+
+	/* ------------------------------------------------------------- checkout */
+
+	public static function virtual_coupon( $false, $code ) {
+		if ( ! is_string( $code ) || '' === $code ) { return $false; }
+		$row = self::find( $code );
+		if ( ! $row ) { return $false; }
+		$parent = new WC_Coupon( (int) $row->coupon_id );
+		if ( ! $parent->get_id() ) { return $false; }
+		$data = $parent->get_data();
+		foreach ( array( 'id', 'code', 'date_created', 'date_modified', 'usage_count', 'used_by', 'meta_data', 'status' ) as $k ) { unset( $data[ $k ] ); }
+		$data['usage_limit'] = 0;
+		self::$virtual[ strtolower( $code ) ] = $row;
+		return $data;
+	}
+
+	public static function validate( $valid, $coupon ) {
+		$code = strtolower( $coupon->get_code() );
+
+		if ( isset( self::$virtual[ $code ] ) ) {
+			$row = self::$virtual[ $code ];
+			$row = self::find( $row->code ); // current state
+			if ( ! $row || 'active' !== $row->status ) { throw new Exception( __( 'This code is no longer valid.', 'ccc' ), 100 ); }
+			if ( 'yes' === self::opt( (int) $row->coupon_id, 'mycred_only', 'no' ) ) { throw new Exception( __( 'This code can only be redeemed for points.', 'ccc' ), 100 ); }
+			$claimed = self::cart_claims_for( $row );
+			if ( (int) $row->uses_count >= (int) $row->uses_allowed && ! $claimed ) {
+				throw new Exception( __( 'This code has already been used.', 'ccc' ), 100 );
+			}
+			return $valid;
+		}
+
+		$cid = $coupon->get_id();
+		if ( $cid && self::enabled( $cid ) ) {
+			$db = self::db();
+			$has = $db->get_var( $db->prepare( 'SELECT 1 FROM ' . self::t( self::T_CODES ) . ' WHERE coupon_id=%d LIMIT 1', $cid ) );
+			if ( $has ) { throw new Exception( __( 'Please enter a full valid child code for this coupon.', 'ccc' ), 100 ); }
+		}
+		return $valid;
+	}
+
+	private static function cart_claims_for( $row ) { return false; }
+
+	public static function on_order_created( $order_id ) {
+		$order = wc_get_order( $order_id );
+		if ( $order ) { self::claim_order( $order ); }
+	}
+
+	public static function on_order_created_obj( $order ) {
+		if ( $order instanceof WC_Order ) { self::claim_order( $order ); }
+	}
+
+	public static function on_status_changed( $order_id, $from, $to ) {
+		$order = wc_get_order( $order_id );
+		if ( ! $order ) { return; }
+		if ( in_array( $to, array( 'cancelled', 'failed', 'refunded' ), true ) ) {
+			self::release_order( $order );
+			return;
+		}
+		self::claim_order( $order );
+		if ( in_array( $to, array( 'processing', 'completed' ), true ) ) { self::apply_order_points( $order ); }
+	}
+
+	private static function claim_order( WC_Order $order ) {
+		$claims = (array) $order->get_meta( '_ccc_claims' );
+		$db = self::db(); $t = self::t( self::T_CODES );
+		$changed = false;
+		foreach ( $order->get_coupon_codes() as $code ) {
+			$key = strtoupper( $code );
+			if ( isset( $claims[ $key ] ) ) { continue; }
+			$row = self::find( $key );
+			if ( ! $row ) { continue; }
+			$ok = $db->query( $db->prepare(
+				"UPDATE $t SET uses_count = uses_count + 1, last_used_at=%s, last_used_by=%d
+				 WHERE id=%d AND status='active' AND uses_count < uses_allowed", self::now(), (int) $order->get_user_id(), $row->id ) );
+			if ( $ok ) {
+				$claims[ $key ] = (int) $row->id;
+				$changed = true;
+				self::log( $row, (int) $order->get_user_id(), $order->get_id(), 'order' );
+			} else {
+				$order->add_order_note( sprintf( 'Child code %s was already used or disabled when this order was placed.', $key ) );
+			}
+		}
+		if ( $changed ) { $order->update_meta_data( '_ccc_claims', $claims ); $order->save(); self::flush_cache(); }
+	}
+
+	private static function release_order( WC_Order $order ) {
+		$claims = (array) $order->get_meta( '_ccc_claims' );
+		if ( ! $claims ) { return; }
+		$db = self::db(); $t = self::t( self::T_CODES );
+		foreach ( $claims as $code => $child_id ) {
+			$db->query( $db->prepare( "UPDATE $t SET uses_count = GREATEST(uses_count - 1, 0) WHERE id=%d", $child_id ) );
+			$db->query( $db->prepare( 'DELETE FROM ' . self::t( self::T_LOG ) . " WHERE child_id=%d AND order_id=%d AND context='order'", $child_id, $order->get_id() ) );
+		}
+		$order->delete_meta_data( '_ccc_claims' );
+		$order->delete_meta_data( '_ccc_points_done' );
+		$order->save();
+		self::flush_cache();
+	}
+
+	private static function apply_order_points( WC_Order $order ) {
+		$user = (int) $order->get_user_id();
+		$claims = (array) $order->get_meta( '_ccc_claims' );
+		if ( ! $user || ! $claims || ! function_exists( 'mycred' ) ) { return; }
+		$done = (array) $order->get_meta( '_ccc_points_done' );
+		foreach ( $claims as $code => $child_id ) {
+			if ( isset( $done[ $code ] ) ) { continue; }
+			$row = self::find( $code );
+			if ( ! $row ) { continue; }
+			$r = self::award_points( (int) $row->coupon_id, $user, $code, $order->get_id(), false );
+			if ( true === $r ) { $done[ $code ] = 1; }
+			elseif ( is_string( $r ) ) { $order->add_order_note( 'myCRED: ' . $r ); }
+		}
+		$order->update_meta_data( '_ccc_points_done', $done );
+		$order->save();
+	}
+
+	private static function log( $row, $user, $order, $ctx ) {
+		self::db()->insert( self::t( self::T_LOG ), array(
+			'child_id' => (int) $row->id, 'coupon_id' => (int) $row->coupon_id, 'code' => $row->code,
+			'user_id' => $user, 'order_id' => $order, 'context' => $ctx, 'created_at' => self::now(),
+		) );
+	}
+
+	/* --------------------------------------------------------------- myCRED */
+
+	private static function mycred_types() {
+		if ( ! function_exists( 'mycred_get_types' ) ) { return array(); }
+		return (array) mycred_get_types();
+	}
+
+	/** @return true|string|null  true=applied, string=error, null=nothing configured */
+	private static function award_points( $coupon_id, $user_id, $code, $ref_id, $strict ) {
+		$type   = self::opt( $coupon_id, 'mycred_type', '' );
+		$amount = (float) self::opt( $coupon_id, 'mycred_amount', 0 );
+		if ( ! $type || 0.0 === $amount || ! function_exists( 'mycred' ) ) { return null; }
+		$m = mycred( $type );
+		if ( ! $m || $m->exclude_user( $user_id ) ) { return 'User is excluded from this points type.'; }
+		if ( $amount < 0 && $m->get_users_balance( $user_id, $type ) < abs( $amount ) ) { return 'Insufficient points balance.'; }
+		$ok = $m->add_creds( 'ccc_child_code', $user_id, $amount,
+			sprintf( 'Coupon code %s', $code ), $ref_id, array( 'code' => $code, 'coupon_id' => $coupon_id ), $type );
+		return $ok ? true : 'Points could not be applied.';
+	}
+
+	/* ----------------------------------------------------- shortcode / gate */
+
+	public static function shortcode_redeem( $atts ) {
+		if ( ! is_user_logged_in() ) {
+			return '<p class="ccc-redeem">' . esc_html__( 'Please log in to redeem a code.', 'ccc' ) . '</p>';
+		}
+		$msg = isset( $_GET['ccc_msg'] ) ? sanitize_text_field( rawurldecode( wp_unslash( $_GET['ccc_msg'] ) ) ) : '';
+		ob_start();
+		?>
+		<form method="post" class="ccc-redeem">
+			<?php if ( $msg ) : ?><p class="ccc-message"><?php echo esc_html( $msg ); ?></p><?php endif; ?>
+			<?php wp_nonce_field( 'ccc_redeem', 'ccc_redeem_nonce' ); ?>
+			<input type="hidden" name="ccc_action" value="redeem">
+			<input type="text" name="ccc_code" placeholder="<?php esc_attr_e( 'Enter your code', 'ccc' ); ?>" required autocomplete="off">
+			<button type="submit"><?php esc_html_e( 'Redeem', 'ccc' ); ?></button>
+		</form>
+		<?php
+		return ob_get_clean();
+	}
+
+	public static function handle_front_post() {
+		if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) || empty( $_POST['ccc_action'] ) ) { return; }
+		$action = sanitize_key( $_POST['ccc_action'] );
+		$code   = self::norm( wp_unslash( $_POST['ccc_code'] ?? '' ) );
+		$back   = wp_get_referer() ?: home_url( '/' );
+		$back   = remove_query_arg( 'ccc_msg', $back );
+
+		if ( 'redeem' === $action ) {
+			if ( ! is_user_logged_in() || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['ccc_redeem_nonce'] ?? '' ) ), 'ccc_redeem' ) ) {
+				wp_safe_redirect( add_query_arg( 'ccc_msg', rawurlencode( 'Session expired. Please try again.' ), $back ) ); exit;
+			}
+			$msg = self::redeem_points( $code, get_current_user_id() );
+			wp_safe_redirect( add_query_arg( 'ccc_msg', rawurlencode( $msg ), $back ) ); exit;
+		}
+
+		if ( 'gate' === $action ) {
+			if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['ccc_gate_nonce'] ?? '' ) ), 'ccc_gate' ) ) { return; }
+			$post_id = absint( $_POST['ccc_post'] ?? 0 );
+			$ok = self::unlock( $code, $post_id );
+			if ( true !== $ok ) { set_transient( 'ccc_gate_err_' . self::visitor_key(), $ok, 60 ); }
+			wp_safe_redirect( get_permalink( $post_id ) ?: $back ); exit;
+		}
+	}
+
+	private static function redeem_points( $code, $user_id ) {
+		if ( '' === $code ) { return 'Please enter a code.'; }
+		$row = self::find( $code );
+		if ( ! $row || 'active' !== $row->status ) { return 'Invalid code.'; }
+		$cid = (int) $row->coupon_id;
+		if ( 'publish' !== get_post_status( $cid ) ) { return 'Invalid code.'; }
+		if ( 0.0 === (float) self::opt( $cid, 'mycred_amount', 0 ) || ! self::opt( $cid, 'mycred_type', '' ) ) { return 'This code has no points attached.'; }
+		$claim = self::claim_row( $row, $user_id );
+		if ( ! $claim ) { return 'This code has already been used.'; }
+		$r = self::award_points( $cid, $user_id, $row->code, (int) $row->id, true );
+		if ( true !== $r ) {
+			self::unclaim_row( $row );
+			return is_string( $r ) ? $r : 'Points could not be applied.';
+		}
+		self::log( $row, $user_id, 0, 'points' );
+		return 'Code redeemed. Your points balance has been updated.';
+	}
+
+	private static function claim_row( $row, $user_id ) {
+		$db = self::db();
+		$ok = $db->query( $db->prepare( 'UPDATE ' . self::t( self::T_CODES ) . " SET uses_count = uses_count + 1, last_used_at=%s, last_used_by=%d
+			WHERE id=%d AND status='active' AND uses_count < uses_allowed", self::now(), $user_id, $row->id ) );
+		self::flush_cache();
+		return (bool) $ok;
+	}
+
+	private static function unclaim_row( $row ) {
+		$db = self::db();
+		$db->query( $db->prepare( 'UPDATE ' . self::t( self::T_CODES ) . ' SET uses_count = GREATEST(uses_count-1,0) WHERE id=%d', $row->id ) );
+		self::flush_cache();
+	}
+
+	/* ----------------------------------------------------------------- gate */
+
+	private static function visitor_key() { return is_user_logged_in() ? 'u' . get_current_user_id() : 'ip' . md5( $_SERVER['REMOTE_ADDR'] ?? '' ); }
+
+	private static function gate_coupons( $post_id ) {
+		$map = (array) get_option( 'ccc_gate_map', array() );
+		return isset( $map[ $post_id ] ) ? array_map( 'intval', $map[ $post_id ] ) : array();
+	}
+
+	private static function granted() {
+		$ids = array();
+		if ( is_user_logged_in() ) { $ids = (array) get_user_meta( get_current_user_id(), 'ccc_gate_access', true ); }
+		if ( ! empty( $_COOKIE[ self::COOKIE ] ) ) {
+			$parts = explode( '.', sanitize_text_field( wp_unslash( $_COOKIE[ self::COOKIE ] ) ), 2 );
+			if ( 2 === count( $parts ) && hash_equals( wp_hash( $parts[0] ), $parts[1] ) ) {
+				$ids = array_merge( $ids, array_filter( array_map( 'absint', explode( ',', $parts[0] ) ) ) );
+			}
+		}
+		return array_map( 'intval', $ids );
+	}
+
+	private static function grant( array $post_ids ) {
+		$all = array_values( array_unique( array_merge( self::granted(), $post_ids ) ) );
+		if ( is_user_logged_in() ) { update_user_meta( get_current_user_id(), 'ccc_gate_access', $all ); }
+		$val = implode( ',', $all );
+		setcookie( self::COOKIE, $val . '.' . wp_hash( $val ), time() + 30 * DAY_IN_SECONDS, COOKIEPATH ?: '/', COOKIE_DOMAIN, is_ssl(), true );
+		$_COOKIE[ self::COOKIE ] = $val . '.' . wp_hash( $val );
+	}
+
+	private static function unlock( $code, $post_id ) {
+		$row = self::find( $code );
+		if ( ! $row || 'active' !== $row->status ) { return 'That code is not valid.'; }
+		$coupons = self::gate_coupons( $post_id );
+		if ( ! in_array( (int) $row->coupon_id, $coupons, true ) ) { return 'That code does not unlock this content.'; }
+		if ( ! self::claim_row( $row, get_current_user_id() ) ) { return 'That code has already been used.'; }
+		self::log( $row, get_current_user_id(), 0, 'gate' );
+		$ids = (array) get_post_meta( (int) $row->coupon_id, '_ccc_gate_ids', true );
+		self::grant( array_map( 'absint', $ids ) );
+		return true;
+	}
+
+	private static function is_gated_for_visitor( $post_id ) {
+		if ( current_user_can( 'edit_post', $post_id ) ) { return false; }
+		if ( ! self::gate_coupons( $post_id ) ) { return false; }
+		return ! in_array( (int) $post_id, self::granted(), true );
+	}
+
+	private static function gate_form( $post_id ) {
+		$err = get_transient( 'ccc_gate_err_' . self::visitor_key() );
+		if ( $err ) { delete_transient( 'ccc_gate_err_' . self::visitor_key() ); }
+		ob_start();
+		?>
+		<div class="ccc-gate" style="padding:20px;border:1px solid #ddd;border-radius:6px;text-align:center">
+			<p><?php esc_html_e( 'This content is restricted. Enter your access code to continue.', 'ccc' ); ?></p>
+			<?php if ( $err ) : ?><p style="color:#b32d2e"><?php echo esc_html( $err ); ?></p><?php endif; ?>
+			<form method="post">
+				<?php wp_nonce_field( 'ccc_gate', 'ccc_gate_nonce' ); ?>
+				<input type="hidden" name="ccc_action" value="gate">
+				<input type="hidden" name="ccc_post" value="<?php echo esc_attr( $post_id ); ?>">
+				<input type="text" name="ccc_code" required autocomplete="off" placeholder="<?php esc_attr_e( 'Access code', 'ccc' ); ?>">
+				<button type="submit"><?php esc_html_e( 'Unlock', 'ccc' ); ?></button>
+			</form>
+		</div>
+		<?php
+		return ob_get_clean();
+	}
+
+	public static function gate_content( $content ) {
+		if ( is_admin() || ! in_the_loop() ) { return $content; }
+		$id = get_the_ID();
+		if ( $id && self::is_gated_for_visitor( $id ) ) { return self::gate_form( $id ); }
+		return $content;
+	}
+
+	public static function gate_excerpt( $excerpt, $post ) {
+		if ( $post && self::is_gated_for_visitor( $post->ID ) ) { return ''; }
+		return $excerpt;
+	}
+}
+
+CCC_Child_Codes::init();
+```
+
+## Behaviour notes
+
+- **Workflow.** Create or edit a coupon, open its **Child Codes** tab, and set the position, length, separator, uses per code, points and gated content. Enter a count and click Generate, then use Export active codes (CSV).
+- **CSV columns.** The export has a serial number and the code, so it can feed Photoshop Variable Data Sets or Illustrator data merge. It's UTF-8 with a BOM, streamed in 5,000-row chunks, and can be filtered by batch with `&batch=`.
+- **Management page.** A **Child Codes** page appears under the existing `buzzjuice` menu. It falls back to WooCommerce if that menu isn't registered.
+- **Reuse is blocked** by the atomic `UPDATE`. Multi-use codes track `uses_count` against `uses_allowed`. The `iapd_coupon_child_log` table records who used which code, in which order, and through which route (order, points or gate).
+- **Parent code alone** is rejected once child codes exist for it.
+- **Points** are applied on the processing or completed order status, once per code. They can also be applied through `[ccc_redeem]`. Debits are refused when the balance is too low.
+- **Gating.** The shortcode and the gate form both need a logged-in user for points. The gate works for guests through a signed cookie that lasts 30 days. Logged-in users also get a stored `ccc_gate_access` user meta. Entering a code consumes one use and unlocks all content gated by that coupon.
+
+## Things to check on staging
+
+- I couldn't test this against your WooCommerce and myCRED versions. The virtual-coupon approach depends on `WC_Coupon::read_manual_coupon()` accepting the parent's property array. Check that a child code shows the correct discount in the cart.
+- The `ccc_db()` fallback uses WordPress's own credentials. If the `koware_iapd` database needs different credentials, hook the `ccc_db_connection` filter to return a `wpdb` object.
+- If you paste `db_helpers.php` and the platform-responses text here, I can wire the exact connection function and fold in any suggestions I missed.
 
 <<STOP PERPLEXITY-2>>
+
+<<START PERPLEXITY-3>>
+
+NULL
+
+<<STOP PERPLEXITY-3>>
 
 <<START ANTIGRAVITY-1>>
 
