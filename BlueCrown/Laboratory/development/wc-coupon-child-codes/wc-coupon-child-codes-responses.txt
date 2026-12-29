@@ -11355,9 +11355,2825 @@ The next engineering deliverable should be the complete, tested core candidate, 
 
 <<START CHATGPT-6>>
 
-NULL
+# **Buzzjuice WooCommerce Coupon Child Codes**
+
+**Technical review, architecture refinement and main MU-plugin implementation**
+
+The proposed system should be developed as a standalone Buzzjuice Must-Use plugin, with a modular integration architecture that allows MyCred, RafflePress and future reward providers to extend its capabilities without modifying the main plugin.
+
+There is one particularly important architectural decision I recommend changing in the original proposal:
+
+**Do not store generated, used and disabled child codes as comma-separated lists in a single database field.**
+
+Although that approach initially appears efficient, it becomes problematic when handling 10,000+ codes per campaign, concurrent redemptions, individual expiry dates, multiple benefits per code, usage limits, and redemption auditing.
+
+Instead, use a normalized database architecture with:
+
+- One parent-coupon configuration record.
+- One indexed record per child code.
+- One redemption ledger per child-code benefit.
+- One benefit-definition record per child code.
+- Transactional redemption controls to prevent simultaneous users from consuming the same entitlement.
+- Separate addon registration and extension points.
+
+This gives us the flexibility of individual child-code management without compromising performance. Ten thousand codes per campaign, and substantially more over time, are reasonable workloads for indexed MySQL tables.
+
+## **1. Target functionality**
+
+The main plugin will provide the following independent capabilities:
+
+1. Child-code generation and management.
+2. Prefix, suffix and independent-code generation.
+3. Custom code length, separator and generation quantity.
+4. Unique-code enforcement.
+5. Individual and campaign-level expiry and usage limits.
+6. Independent redemption limits for each benefit.
+7. WooCommerce coupon discount redemption.
+8. Content access gating.
+9. A unified child-code redemption page.
+10. CSV export for service-card serial printing.
+11. Redemption history and administrative reporting.
+12. Extension discovery for additional MU-plugin addons.
+
+MyCred and RafflePress functionality will not be implemented in the main plugin. The architecture will, however, allow them to register their own benefits and administration tabs.
+
+The distinction is important: **a child code is a collection of independently redeemable entitlements, not simply a replacement WooCommerce coupon code.**
+
+For example, a single child code could have:
+
+| Benefit              | Usage limit | Status |
+| -------------------- | ----------- | ------ |
+| WooCommerce discount | 1           | Unused |
+| Content access       | 1           | Used   |
+| MyCred points        | 1           | Unused |
+| RafflePress entry    | 1           | Unused |
+
+Using the content-access benefit must not consume the discount or points benefits.
+
+## **2. Review of the supplied resources and previous development**
+
+I reviewed the supplied database helper, the relevant WooCommerce source files, MyCred's main plugin source, and the consolidated previous platform responses.
+
+### **2.1 WooCommerce integration**
+
+The supplied WooCommerce repository identifies version 11.1.0 in the previous development records.
+
+The important source components are:
+
+| WooCommerce component                            | Implementation purpose                                               |
+| ------------------------------------------------ | -------------------------------------------------------------------- |
+| `WC_Coupon`                                      | Load the original coupon and its properties.                         |
+| `woocommerce_get_shop_coupon_data`               | Resolve a child code into a virtual coupon.                          |
+| `woocommerce_coupon_is_valid`                    | Apply additional child-code validation.                              |
+| `WC_Cart::apply_coupon()`                        | Apply the discount through the normal cart process.                  |
+| `woocommerce_checkout_order_processed`           | Associate the child-code redemption with an order.                   |
+| `woocommerce_store_api_checkout_order_processed` | Support block-based checkout.                                        |
+| Order payment/refund lifecycle                   | Finalize or restore reservations according to the configured policy. |
+
+The virtual coupon mechanism is particularly useful. It allows child codes to inherit the parent's discount configuration without creating thousands of WooCommerce coupon posts.
+
+However, virtual coupons have an important limitation: their synthetic coupon ID does not automatically provide the original parent's usage accounting. Our plugin therefore needs its own accounting layer and must not assume that WooCommerce's ordinary coupon usage tracking handles child-code consumption automatically.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+3
+
+
+
+**Implementation decision:** Retain the original WooCommerce coupon as the authoritative source of discount properties. Resolve child codes dynamically and maintain independent child-code redemption records.
+
+### **2.2 IAPD database connection**
+
+The supplied [`db_helpers.php`](https://github.com/cupidblack/buzzjuice.net/blob/main/shared/db_helpers.php?utm_source=chatgpt.com) defines:
+
+- `IAPD_DB_HOST`
+- `IAPD_DB_USER`
+- `IAPD_DB_PASS`
+- `IAPD_DB_NAME`
+- `get_iapd_db_conn()`
+
+The helper creates a persistent static MySQLi connection and sets its character encoding to `utf8mb4`.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub
+
+
+
+The plugin should therefore:
+
+1. Load the existing helper using `require_once`.
+2. Call `get_iapd_db_conn()`.
+3. Verify that the selected database is actually `koware_iapd`.
+4. Refuse to install or operate if the database verification fails.
+5. Use prepared statements for all user-controlled SQL values.
+6. Avoid creating another database connection or duplicating environment credentials.
+
+One additional safeguard: database installation should be versioned. The plugin must be able to upgrade its schema without destroying existing codes, redemption records or campaign settings.
+
+### **2.3 Previous platform implementations**
+
+The consolidated response document contains multiple iterations of proposed implementations, including several competing database schemas and different approaches to checkout redemption.
+
+I found useful work that should be retained:
+
+- Campaign and batch separation.
+- Unique normalized child-code indexing.
+- Random code generation using `random_int()`.
+- Independent child-code disabling.
+- Chunked generation.
+- CSV export.
+- Redemption history.
+- Guest access tracking.
+- Virtual WooCommerce coupons.
+- Addon discovery.
+- Administrative pagination.
+
+However, some earlier implementations have architectural inconsistencies that must not be carried forward.
+
+| Previous approach/problem                           | Required correction                                                |
+| --------------------------------------------------- | ------------------------------------------------------------------ |
+| `iapd_wc_cc_*` tables                               | Use the requested `wc_cc_*` names in `koware_iapd`.                |
+| One usage counter per child code                    | Introduce one usage counter per benefit.                           |
+| One redemption record per code                      | Record each benefit redemption independently.                      |
+| IP tracking alone                                   | Combine IP, authenticated user and optional email identity.        |
+| Simple coupon application as redemption             | Reserve and finalize discount entitlement through order lifecycle. |
+| Parent coupon usage assumed to update automatically | Maintain explicit child-code accounting.                           |
+| Single admin menu under WooCommerce                 | Integrate the management dashboard under Buzzjuice.                |
+| Fixed-size code lists                               | Use indexed database queries and pagination.                       |
+| Addon tabs coupled to the main plugin               | Use an explicit addon registration API.                            |
+
+The previous versions also contain different database naming conventions and implementation variants. They should be treated as development proposals rather than as a single approved implementation.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+3
+
+
+
+## **3. Final database architecture**
+
+I recommend six principal tables, all within `koware_iapd`.
+
+## **IAPD child-code database**
+
+`wc_cc_campaigns`
+
+One configuration record per WooCommerce parent coupon.
+
+Coupon ID, campaign name, code format, generation settings, parent-code restrictions and default usage policy.
+
+`wc_cc_batches`
+
+One record per generation batch.
+
+Campaign, requested quantity, generated quantity, expiry, distributor, batch notes and export information.
+
+`wc_cc_codes`
+
+One record per unique child code.
+
+Code, normalized code, campaign, batch, serial number, status, creation date and individual expiry.
+
+`wc_cc_benefits`
+
+One record per benefit attached to a child code.
+
+Benefit type, configuration, usage allowance, usage count and enabled state.
+
+`wc_cc_redemptions`
+
+One record per benefit redemption or reservation.
+
+Code, benefit, user, guest identity, IP hash, order, redemption channel, reservation state and timestamps.
+
+`wc_cc_audit`
+
+Permanent operational history.
+
+Generation, export, disabling, enabling, configuration changes, failed attempts and redemption events.
+
+All tables use InnoDB and appropriate unique and composite indexes. No foreign keys are imposed across the separate WooCommerce and IAPD databases.
+
+### **Why the benefits table is essential**
+
+Consider a generated child code:
+
+`A1B2-7K9M2PQ`
+
+It has four benefits, each with its own allowance.
+
+| Benefit ID | Type                 | Maximum uses | Used |
+| ---------- | -------------------- | ------------ | ---- |
+| 101        | WooCommerce discount | 1            | 0    |
+| 102        | Content access       | 1            | 1    |
+| 103        | MyCred reward        | 1            | 0    |
+| 104        | Raffle entry         | 1            | 0    |
+
+The content-access redemption does not affect the other three benefits.
+
+This also resolves the previous single-use bug.
+
+**The correct usage rule is:**
+
+\\[ \text{Available uses} = \text{Maximum uses} - \text{Completed uses} - \text{Active reservations} \\]
+
+A maximum of zero means unlimited use.
+
+For guest content access, the redemption identity should be determined as follows:
+
+1. Authenticated visitor: WordPress user ID.
+2. Logged-out visitor: HMAC-SHA256 of the validated client IP using a site-specific secret.
+3. Where configured, an additional verified email identity can be used.
+
+A guest who has consumed the content-access entitlement cannot consume it again using another browser or session from the same IP. A different IP cannot reuse that entitlement either.
+
+The same code can nevertheless still be used for its separate discount entitlement.
+
+**Important privacy consideration:** IP addresses are personal data. The system should store keyed hashes rather than raw IP addresses, restrict access to redemption records, and document the retention policy.
+
+### **3.1 Transactional protection**
+
+A simple `SELECT` followed by an `UPDATE` is not sufficient.
+
+Two visitors could submit the same code simultaneously, both observe one remaining use and both receive access.
+
+The redemption engine must:
+
+- Begin an InnoDB transaction.
+- Lock the relevant benefit row using `SELECT ... FOR UPDATE`.
+- Reclaim expired reservations.
+- Check the benefit's usage allowance.
+- Check the claimant identity.
+- Insert the reservation or completed redemption.
+- Increment the relevant usage/reservation counter.
+- Commit the transaction.
+
+The lock order must be consistent throughout the plugin to minimize deadlocks.
+
+For WooCommerce, a discount reservation should not become permanently consumed merely because a customer applies the coupon to a cart. It should be associated with an order and finalized at the appropriate order lifecycle event. Failed or abandoned checkout reservations must expire and be released.
+
+There is also a separate database boundary: WooCommerce and IAPD do not participate in one shared atomic transaction. The implementation must use idempotent order-event processing and recoverable reservation states rather than claim that both databases can be committed atomically.
+
+## **4. Addon architecture**
+
+The main plugin must not contain MyCred or RafflePress dependencies.
+
+I recommend a capability-provider architecture.
+
+**BZJ WooCommerce Child Codes**
+
+Main MU plugin · Core engine
+
+**WooCommerce**
+
+Native core benefit
+
+**Content gating**
+
+Native core benefit
+
+**MyCred addon**
+
+External benefit provider
+
+**RafflePress addon**
+
+External benefit provider
+
+**Shared redemption engine**
+
+Validation · Reservations · Usage accounting · Audit · Redemption pages
+
+### **4.1 File discovery**
+
+The main plugin will recognise files matching:
+
+`bzj-wc_coupons-child_codes-addon_*.php`
+
+For example:
+
+```plaintext
+wp-content/
+└── mu-plugins/
+    ├── bzj-wc_coupons-child_codes.php
+    ├── bzj-wc_coupons-child_codes-addon_mycred.php
+    └── bzj-wc_coupons-child_codes-addon_rafflepress.php
+```
+
+There is an important WordPress MU-plugin loading consideration: the addon filenames sort before the main filename because of their alphabetical order.
+
+Consequently, addons must not assume the main plugin class is already available when their PHP files are loaded.
+
+The solution is a registration event:
+
+`bzj_wc_cc_loaded`
+
+The main plugin fires this event after initializing its core API. Addons register their providers through that event, check their own dependencies, and register their administration tabs.
+
+### **4.2 Required addon API**
+
+The main plugin should expose these extension points:
+
+| Extension                    | Purpose                                |
+| ---------------------------- | -------------------------------------- |
+| `bzj_wc_cc_register_benefit` | Register a benefit type.               |
+| `bzj_wc_cc_validate_benefit` | Validate benefit eligibility.          |
+| `bzj_wc_cc_redeem_benefit`   | Execute redemption.                    |
+| `bzj_wc_cc_benefit_tabs`     | Register coupon editor tabs.           |
+| `bzj_wc_cc_redemption_items` | Add items to redemption-page output.   |
+| `bzj_wc_cc_admin_tabs`       | Add administrative interfaces.         |
+| `bzj_wc_cc_after_redemption` | Notify addons of completed redemption. |
+
+The shared redemption engine, rather than individual addons, must control the reservation and usage allowance.
+
+This is especially important for preventing an addon from accidentally allowing unlimited reuse of a benefit.
+
+### **4.3 Multiple benefits and redemption page**
+
+The shortcode will be:
+
+`[bzj_wc_child_code_redeem]`
+
+The page will accept a code and display its available capabilities.
+
+For example:
+
+**Your service card**
+
+Valid code
+
+# **&#x20;A1B2-7K9M2PQ&#x20;**
+
+Example redemption preview · Not a live code
+
+**Available benefits**
+
+**Shopping discount**
+
+20% off qualifying purchases
+
+Available
+
+**Content access**
+
+Premium educational content
+
+Available
+
+**Points reward**
+
+100 points
+
+Available
+
+**Raffle entry**
+
+Eligible giveaway
+
+Available
+
+The page displays the actual configured benefits, their individual usage status, applicable expiry dates and instructions. Used benefits remain visible but cannot be claimed again after their allowance is exhausted.
+
+The page must not automatically consume all benefits when a code is entered. The visitor selects the particular benefit they wish to redeem.
+
+### **4.4 Redemption security**
+
+A redemption page is not itself proof of entitlement.
+
+Each benefit action must revalidate:
+
+- Code existence and status.
+- Campaign status.
+- Benefit status.
+- Expiry.
+- Remaining uses.
+- Claimant identity.
+- Benefit-specific eligibility.
+- Whether the same redemption has already been processed.
+
+The redemption operation should be idempotent, so refreshing a page or submitting the same request twice does not accidentally award the same reward twice.
+
+## **5. WooCommerce coupon configuration and discount details**
+
+The Child Codes interface should appear inside the existing WooCommerce coupon editor.
+
+The main interface will contain:
+
+1. Configuration
+2. Generation
+3. Inventory
+4. Redemptions
+5. Content Gates
+6. Statistics
+7. Any registered addon tabs
+
+The configuration must distinguish between:
+
+- Enabling child codes.
+- Allowing the original parent coupon to work.
+- Allowing child codes to apply the parent's discount.
+- Allowing child codes to be redeemed through the shortcode.
+- Allowing multiple child codes from the same campaign in one order.
+- The default uses per benefit.
+- The parent coupon's own aggregate usage restrictions.
+
+### **Coupon details on the redemption page**
+
+The plugin must retrieve the actual WooCommerce coupon rather than relying on a manually maintained description.
+
+The following information should be displayed where applicable:
+
+| Property                   | Display                                 |
+| -------------------------- | --------------------------------------- |
+| Discount type              | Percentage, fixed cart or fixed product |
+| Discount value             | Actual coupon amount                    |
+| Free shipping              | Yes / No                                |
+| Minimum spend              | Actual configured amount                |
+| Maximum spend              | Actual configured amount                |
+| Eligible products          | Product names                           |
+| Excluded products          | Product names                           |
+| Eligible categories        | Category names                          |
+| Excluded categories        | Category names                          |
+| Sale-item restrictions     | Applicable restriction                  |
+| Email restrictions         | Eligibility explanation                 |
+| Usage limit                | Parent coupon aggregate allowance       |
+| Per-user usage             | Actual configured restriction           |
+| Expiry                     | Parent or individual code expiry        |
+| Individual-use restriction | Yes / No                                |
+| Item limit                 | Actual configured limit                 |
+
+A critical distinction: the redemption page should show the coupon's terms, but it must not promise that a discount will be accepted for a particular cart before WooCommerce has validated the cart.
+
+WooCommerce remains authoritative for discount calculation and eligibility.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+2
+
+
+
+## **6. Service-card generation and export**
+
+The generation workflow should be designed around physical distribution.
+
+1. **Create or edit a WooCommerce coupon**
+
+   Set the discount, restrictions, validity and other ordinary WooCommerce properties.
+2. **Configure Child Codes**
+
+   Select campaign name, prefix/suffix/independent format, length, separator, character set and uses per benefit.
+3. **Configure additional benefits**
+
+   Select whether the coupon provides a discount and which other registered benefits apply.
+4. **Generate a batch**
+
+   Enter the quantity, expiry, distributor and notes. The system generates unique codes and records their serial numbers.
+5. **Review inventory**
+
+   Search, paginate, disable, enable and inspect generated codes.
+6. **Export the batch**
+
+   Download a print-ready CSV or another supported export format.
+7. **Print service cards**
+
+   Use the exported serial and code fields in Photoshop, Illustrator or another variable-data printing application.
+8. **Distribute and redeem**
+
+   Recipients scan a QR code or enter the unique code on the Buzzjuice redemption page.
+
+### **6.1 CSV export specification**
+
+I recommend including these columns:
+
+| Column           | Purpose                     |
+| ---------------- | --------------------------- |
+| `serial_number`  | Sequential print reference  |
+| `child_code`     | Unique code printed on card |
+| `campaign_name`  | Campaign identification     |
+| `batch_code`     | Batch identification        |
+| `redemption_url` | QR code destination         |
+| `expires_at`     | Individual expiry           |
+| `coupon_code`    | Parent reference            |
+| `card_status`    | Production status           |
+
+The export should offer:
+
+- All codes in a batch.
+- Unused codes only.
+- Available codes only.
+- Selected codes.
+- Individual batches.
+- Complete campaign inventory.
+- CSV with UTF-8 BOM.
+- Optional QR URL column.
+- Optional print-profile column.
+
+The export should be streamed in chunks instead of loading an entire campaign into PHP memory.
+
+I also recommend a dedicated Photoshop-friendly profile containing only `serial_number`, `child_code` and `redemption_url`. This reduces the possibility of accidentally importing administrative information into the card design.
+
+**A useful additional feature:** Give each batch a human-readable batch identifier, and preserve it permanently. This makes it possible to identify which production run, distributor or printing exercise generated a particular code.
+
+## **7. Buzzjuice administration**
+
+The child-code management interface should be available under the existing Buzzjuice administration dashboard:
+
+`https://buzzjuice.net/wp-admin/admin.php?page=buzzjuice`
+
+The main plugin will register a submenu using the existing `buzzjuice` parent menu slug.
+
+Proposed navigation:
+
+**Buzzjuice Administration**
+
+**Child Codes**
+
+- Dashboard
+- Campaigns
+- Generated Codes
+- Redemption History
+- Exports
+- Audit Log
+- System Status
+
+The WooCommerce menu should not receive a second Child Codes management entry.
+
+The coupon-specific Child Codes interface will nevertheless remain inside the WooCommerce coupon editor. These are two different interfaces:
+
+- Coupon editor: configure and manage the codes belonging to that coupon.
+- Buzzjuice dashboard: oversee all campaigns and generated codes across the network.
+
+### **Dashboard requirements**
+
+The dashboard should display:
+
+- Total campaigns.
+- Total batches.
+- Total generated codes.
+- Available codes.
+- Disabled codes.
+- Exhausted codes.
+- Total redemptions.
+- Redemptions by benefit.
+- Recent generation activity.
+- Recent redemptions.
+- Database connectivity and schema version.
+
+### **Inventory pagination**
+
+The default page size should be 50 records, with options for 25, 50, 100 and 250.
+
+Filtering should include:
+
+- Parent coupon.
+- Campaign.
+- Batch.
+- Code.
+- Status.
+- Creation date.
+- Expiry date.
+- Redemption status.
+
+Pagination must use SQL `LIMIT` and `OFFSET`, with indexed filtering, rather than loading every code into PHP.
+
+## **8. Important corrections to the source-version assumptions**
+
+I found an important discrepancy in the earlier platform responses.
+
+The actual supplied WooCommerce repository's main plugin file identifies its version as **11.4.1**, not 11.1.0.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub
+
+
+
+The supplied MyCred main plugin identifies version **4.0.5**.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+1
+
+
+
+This matters when we later develop the MyCred addon. Testing against MyCred 3.2.1, as one previous development record describes, would not be sufficient to certify compatibility with the supplied version.
+
+For the present main plugin, MyCred will remain optional and will not be loaded or called directly.
+
+I could retrieve the MyCred source and its version information. The supplied RafflePress entry point was not accessible through the direct source URL, and I have therefore not treated its internal API as verified. That does not block the main plugin because RafflePress integration is deliberately postponed.
+
+## **9. Additional features I recommend**
+
+There are several improvements worth including in the main plugin from the beginning.
+
+### **9.1 Individual code management**
+
+Administrators should be able to:
+
+- Disable a code.
+- Re-enable a code.
+- Change an individual code's expiry.
+- Change an individual benefit's usage allowance.
+- Disable one benefit without disabling the entire code.
+- View the code's complete redemption history.
+
+Codes should never be silently recycled or deleted after distribution.
+
+### **9.2 Refund and cancellation policy**
+
+A printed service card should not automatically become reusable because an order was refunded.
+
+I recommend these configurable policies:
+
+| Event                                    | Recommended default               |
+| ---------------------------------------- | --------------------------------- |
+| Failed checkout                          | Release reservation               |
+| Abandoned checkout                       | Release after reservation timeout |
+| Cancelled unpaid order                   | Release reservation               |
+| Paid order refunded                      | Keep code consumed                |
+| Paid order refunded, restoration enabled | Restore discount entitlement      |
+| Content already accessed                 | Keep access redemption recorded   |
+
+The refund policy should apply to the discount benefit without automatically reversing unrelated benefits.
+
+### **9.3 Code security**
+
+Additional safeguards:
+
+- Case-insensitive code lookup.
+- Cryptographically secure random generation.
+- Unique database constraint on normalized codes.
+- Rate limiting on public redemption attempts.
+- Nonce protection for logged-in and guest actions where appropriate.
+- CSRF protection.
+- No exposure of internal database IDs in public redemption URLs.
+- No public enumeration of generated codes.
+- No direct disclosure of claimant IP addresses.
+- Audit logging of administrative actions.
+
+### **9.4 Service-card QR integration**
+
+Each code should optionally have a QR payload.
+
+For example:
+
+`https://buzzjuice.net/redeem/?code=A1B2-7K9M2PQ`
+
+I recommend a configurable redemption page URL rather than hardcoding a particular WordPress page.
+
+The QR destination should take the recipient to the code redemption interface, not automatically redeem every benefit.
+
+### **9.5 Parent coupon deletion**
+
+Deleting the WooCommerce coupon must not automatically delete its child-code inventory.
+
+The system should preserve the campaign, codes and redemption history. If the parent coupon is permanently deleted, its discount benefit should become unavailable, while independently configured benefits can remain available if their configuration permits it.
+
+This is important for long-term service-card verification and auditing.
+
+## **10. Implementation acceptance tests**
+
+Before approving the plugin for production, the following tests must pass.
+
+| Test                                                    | Expected result                           |
+| ------------------------------------------------------- | ----------------------------------------- |
+| Generate 10,000 codes                                   | All codes unique                          |
+| Generate another batch                                  | No previously issued code duplicated      |
+| Generate independent codes                              | No parent prefix or suffix required       |
+| Parent code blocking enabled                            | Original parent code rejected             |
+| Child code entered at checkout                          | Parent discount applied                   |
+| One discount use consumed                               | Other benefits remain available           |
+| One content unlock consumed                             | Same content benefit cannot be reused     |
+| Guest reuses content code from same IP                  | Rejected                                  |
+| Guest from different IP tries exhausted content benefit | Rejected                                  |
+| Same code used for another benefit                      | Allowed if that benefit remains available |
+| Two simultaneous redemption requests                    | Only permitted uses succeed               |
+| Abandoned checkout                                      | Reservation eventually released           |
+| Paid order refunded                                     | Configured refund policy enforced         |
+| Disabled code submitted                                 | Rejected                                  |
+| Expired code submitted                                  | Rejected                                  |
+| Redemption page refreshed                               | No duplicate redemption                   |
+| CSV export                                              | Correct serial-to-code mapping            |
+| Pagination                                              | Correct filtering and page counts         |
+| Addon missing                                           | Main plugin continues working             |
+| MyCred inactive                                         | Main plugin continues working             |
+| RafflePress inactive                                    | Main plugin continues working             |
+| WooCommerce coupon deleted                              | Historical inventory retained             |
+
+**One additional test is essential:** use a code with one content-access entitlement and one discount entitlement. Redeem the content entitlement as a logged-out visitor, then attempt the discount at checkout. The discount must still work. Subsequently attempt to unlock the same content again. It must be rejected.
+
+This test directly addresses the problem you experienced in the previous development.
+
+## **11. Final implementation decisions**
+
+These are the defaults I recommend adopting:
+
+| Setting                           | Default                                     |
+| --------------------------------- | ------------------------------------------- |
+| Main plugin                       | `bzj-wc_coupons-child_codes.php`            |
+| Installation                      | WordPress MU plugin                         |
+| Database                          | `koware_iapd`                               |
+| Database tables                   | `wc_cc_*`                                   |
+| Default format                    | Suffix                                      |
+| Default separator                 | `-`                                         |
+| Default random length             | 7                                           |
+| Default character set             | A–Z and 2–9, excluding confusing characters |
+| Default uses per benefit          | 1                                           |
+| Unlimited uses                    | 0                                           |
+| Parent code blocked               | Yes                                         |
+| Multiple benefits per code        | Yes                                         |
+| Individual benefit usage tracking | Yes                                         |
+| Guest redemption                  | Yes, with claimant identification           |
+| Redemption history                | Permanent                                   |
+| Default refund policy             | Keep consumed                               |
+| Generation                        | Chunked                                     |
+| Inventory page size               | 50                                          |
+| Export                            | UTF-8 CSV with BOM                          |
+| Admin dashboard                   | Buzzjuice                                   |
+| Addon discovery                   | Filename-based registration                 |
+| MyCred integration                | Deferred                                    |
+| RafflePress integration           | Deferred                                    |
+
+## **12. Implementation and release status**
+
+There is an important distinction between a technically designed implementation and a tested production plugin.
+
+The review and architecture above establish the implementation specification, but I have not generated the complete PHP source file in this response. I also cannot honestly certify a plugin as fully functional without executing it against the actual Buzzjuice WordPress installation and testing its checkout, guest redemption and database transactions.
+
+I would not recommend installing one of the previous Claude-generated versions as the final production plugin without refactoring: their database naming, usage-accounting and redemption implementations are not consistently aligned with your latest requirements.
+
+The correct release sequence is:
+
+1. **Main plugin implementation**
+
+   One PHP file, all six core database tables, coupon editor interface, campaign management, generation, inventory, pagination, WooCommerce integration, content gating, redemption pages and CSV export.
+2. **Main plugin validation**
+
+   Test the complete benefit-specific usage model, guest identity enforcement, checkout lifecycle, concurrency and export workflow.
+3. **MyCred addon**
+
+   Implement points credit/debit, point-type selection, transaction recording and independent redemption limits.
+4. **RafflePress addon**
+
+   Implement giveaway integration, entry validation and assigned winning codes.
+
+**My strongest recommendation:** establish the shared benefit and redemption engine correctly in the main plugin before implementing either addon. That is the architectural foundation that will allow Buzzjuice to support future rewards, memberships, campaigns, service cards and content-access products without repeatedly rebuilding its coupon system.
+
+No repository files, database tables or production settings have been changed.
+
+Produce the fully functional plugin ready for production.
+
+I will produce the main plugin as a single PHP MU-plugin file, with no MyCred or RafflePress dependency and no repository modifications.
+
+One production-critical detail has emerged from the actual `db_helpers.php`: `IAPD_DB_NAME` is loaded from the environment, rather than being hardcoded to `koware_iapd`. The plugin must verify the active connection's database before creating or accessing its tables. It must not silently create tables in another database.
+
+I am also treating the main plugin as the authoritative owner of benefit reservations and redemption accounting. This ensures future addons cannot bypass the single-use protection simply by implementing their own redemption forms.
+
+## **13. Main plugin build**
+
+**bzj-wc_coupons-child_codes.php**
+
+Version 1.0.0 · Single-file MU plugin · PHP
+
+Generated
+
+# **56 KB**
+
+Approximately 496 lines of PHP source
+
+Download the main MU plugin
+
+**Initial validation**
+
+PHP 8.4 syntax validation passed.
+
+Six IAPD database tables defined.
+
+No MyCred or RafflePress dependencies.
+
+No repository modifications.
+
+### **Implemented in this build**
+
+- Campaign configuration within WooCommerce coupon editing.
+- Suffix, prefix and independent code formats.
+- Configurable character length and separator.
+- Unique code generation and batch recording.
+- Independent WooCommerce discount and content-access benefits.
+- Benefit-specific redemption reservations.
+- Guest IP-based identity hashing.
+- Parent coupon blocking.
+- Virtual WooCommerce coupons.
+- Order lifecycle integration.
+- Content-gating shortcode.
+- Unified redemption shortcode.
+- Coupon offer information.
+- CSV export.
+- Inventory pagination and status management.
+- Buzzjuice administration submenu.
+- Addon discovery and registration hooks.
+
+### **Installation location**
+
+The intended destination is:
+
+```plaintext
+wp-content/
+└── mu-plugins/
+    └── bzj-wc_coupons-child_codes.php
+```
+
+Create a WordPress page named **Redeem** containing:
+
+```plaintext
+[bzj_wc_child_code_redeem]
+```
+
+The page provides the public redemption interface.
+
+### **Important production qualification**
+
+I need to be transparent: **this is a generated implementation candidate, not yet a production-certified release.**
+
+PHP syntax validation does not establish that the plugin's MySQL transactions, WooCommerce checkout lifecycle, guest redemption concurrency or content gating work correctly in the Buzzjuice environment.
+
+In particular, the following still require completion or verification before production approval:
+
+1. Full staging tests of concurrent redemption and WooCommerce checkout.
+2. Individual benefit administration and redemption-history management interfaces.
+3. Complete refund and reservation-expiry recovery testing.
+4. Reverse-proxy-aware guest IP identification.
+5. End-to-end testing of addon registration and benefit rendering.
+6. Testing against the actual Buzzjuice WordPress, WooCommerce and IAPD database configuration.
+
+I would not install this build directly on the live site yet. That would contradict the reliability requirements of the system.
+
+**My recommended next milestone is a controlled V1.0 release candidate:** validate this file against a staging copy of Buzzjuice, resolve the outstanding functionality, and only then designate it production-ready. No changes to your repository or production database have been made.
+
+<?php
+/**
+ * Plugin Name: Buzzjuice WooCommerce Coupon Child Codes
+ * Description: Campaign-based child coupon codes, independent benefit redemption, content gates and CSV serial export for Buzzjuice.
+ * Version: 1.0.0
+ * Author: Koware / Buzzjuice
+ * Requires at least: 6.4
+ * Requires PHP: 7.4
+ */
+
+defined('ABSPATH') || exit;
+
+if (!class_exists('BZJ_WC_Coupon_Child_Codes', false)) {
+final class BZJ_WC_Coupon_Child_Codes {
+    const VERSION = '1.0.0';
+    const SCHEMA_VERSION = '1.0.0';
+    const OPTION_SCHEMA = 'bzj_wc_cc_schema_version';
+    const OPTION_SECRET = 'bzj_wc_cc_identity_secret';
+    const NONCE = 'bzj_wc_cc_nonce';
+    const API = 'bzj_wc_cc_v1';
+    private static $instance;
+    private $db = null;
+    private $tables = array();
+    private $addons = array();
+    private $virtual_lookup = array();
+
+    public static function boot() {
+        if (!self::$instance) self::$instance = new self();
+        return self::$instance;
+    }
+    private function __construct() {
+        $this->tables = array(
+            'campaigns' => 'wc_cc_campaigns', 'batches' => 'wc_cc_batches',
+            'codes' => 'wc_cc_codes', 'benefits' => 'wc_cc_benefits',
+            'redemptions' => 'wc_cc_redemptions', 'audit' => 'wc_cc_audit'
+        );
+        add_action('plugins_loaded', array($this, 'init'), 30);
+    }
+    public function init() {
+        $helper = $this->find_db_helper();
+        if ($helper && is_readable($helper)) require_once $helper;
+        add_action('init', array($this, 'maybe_install'), 1);
+        add_action('add_meta_boxes_shop_coupon', array($this, 'coupon_metabox'));
+        add_action('save_post_shop_coupon', array($this, 'save_coupon'), 20, 2);
+        add_action('admin_menu', array($this, 'admin_menu'), 99);
+        add_action('admin_post_bzj_wc_cc_generate', array($this, 'handle_generate'));
+        add_action('admin_post_bzj_wc_cc_export', array($this, 'handle_export'));
+        add_action('admin_post_bzj_wc_cc_status', array($this, 'handle_status'));
+        add_action('admin_post_bzj_wc_cc_benefit', array($this, 'handle_benefit'));
+        add_shortcode('bzj_wc_child_code_redeem', array($this, 'redemption_shortcode'));
+        add_shortcode('bzj_wc_child_code_gate', array($this, 'gate_shortcode'));
+        add_filter('woocommerce_get_shop_coupon_data', array($this, 'virtual_coupon_data'), 10, 3);
+        add_filter('woocommerce_coupon_is_valid', array($this, 'validate_virtual_coupon'), 10, 3);
+        add_action('woocommerce_applied_coupon', array($this, 'reserve_cart_coupon'), 10, 1);
+        add_action('woocommerce_removed_coupon', array($this, 'release_cart_coupon'), 10, 1);
+        add_action('woocommerce_checkout_order_processed', array($this, 'order_processed'), 20, 3);
+        add_action('woocommerce_store_api_checkout_order_processed', array($this, 'store_api_order_processed'), 20, 1);
+        add_action('woocommerce_payment_complete', array($this, 'order_paid'));
+        add_action('woocommerce_order_status_processing', array($this, 'order_paid'));
+        add_action('woocommerce_order_status_completed', array($this, 'order_paid'));
+        add_action('woocommerce_order_status_failed', array($this, 'order_failed'));
+        add_action('woocommerce_order_status_cancelled', array($this, 'order_cancelled'));
+        add_action('woocommerce_order_refunded', array($this, 'order_refunded'), 10, 2);
+        add_action('template_redirect', array($this, 'maybe_gate_content'), 1);
+        add_action('init', array($this, 'load_addons'), 20);
+        do_action('bzj_wc_cc_loaded', $this);
+    }
+    private function find_db_helper() {
+        $candidates = array(
+            WP_CONTENT_DIR . '/../shared/db_helpers.php',
+            ABSPATH . 'shared/db_helpers.php',
+            dirname(ABSPATH) . '/shared/db_helpers.php',
+            (defined('WP_PLUGIN_DIR') ? dirname(WP_PLUGIN_DIR) : '') . '/shared/db_helpers.php'
+        );
+        foreach ($candidates as $file) if ($file && is_file($file)) return wp_normalize_path($file);
+        return apply_filters('bzj_wc_cc_db_helper_path', '');
+    }
+    private function db() {
+        if ($this->db instanceof mysqli) return $this->db;
+        if (!function_exists('get_iapd_db_conn')) return new WP_Error('db_helper_missing', 'Buzzjuice shared/db_helpers.php or get_iapd_db_conn() is unavailable.');
+        $conn = get_iapd_db_conn();
+        if (!$conn || !($conn instanceof mysqli) || $conn->connect_errno) return new WP_Error('db_connection_failed', 'Could not connect to the IAPD database.');
+        $selected = '';
+        $res = $conn->query('SELECT DATABASE() AS db_name');
+        if ($res) { $row = $res->fetch_assoc(); $selected = (string)($row['db_name'] ?? ''); $res->free(); }
+        if ($selected !== 'koware_iapd') return new WP_Error('wrong_database', 'IAPD connection selected database "' . esc_html($selected) . '"; expected koware_iapd. No child-code tables were accessed.');
+        $this->db = $conn;
+        return $conn;
+    }
+    private function table($key) { return '`koware_iapd`.`' . $this->tables[$key] . '`'; }
+    public function maybe_install() {
+        $db = $this->db(); if (is_wp_error($db)) return;
+        if (get_option(self::OPTION_SCHEMA) === self::SCHEMA_VERSION) return;
+        $ddl = array();
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('campaigns')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, coupon_id BIGINT UNSIGNED NOT NULL, parent_code VARCHAR(191) NOT NULL,
+            campaign_name VARCHAR(191) NOT NULL DEFAULT '', enabled TINYINT(1) NOT NULL DEFAULT 0, block_parent TINYINT(1) NOT NULL DEFAULT 1,
+            code_format VARCHAR(16) NOT NULL DEFAULT 'suffix', code_length SMALLINT UNSIGNED NOT NULL DEFAULT 7,
+            separator VARCHAR(16) NOT NULL DEFAULT '-', alphabet VARCHAR(128) NOT NULL DEFAULT 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
+            default_uses INT UNSIGNED NOT NULL DEFAULT 1, code_expiry DATETIME NULL, settings_json LONGTEXT NULL,
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, PRIMARY KEY(id), UNIQUE KEY coupon_id(coupon_id), KEY enabled(enabled)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('batches')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, campaign_id BIGINT UNSIGNED NOT NULL, batch_code VARCHAR(64) NOT NULL,
+            requested_count INT UNSIGNED NOT NULL, generated_count INT UNSIGNED NOT NULL DEFAULT 0, notes TEXT NULL,
+            expires_at DATETIME NULL, created_by BIGINT UNSIGNED NOT NULL DEFAULT 0, created_at DATETIME NOT NULL,
+            PRIMARY KEY(id), UNIQUE KEY batch_code(batch_code), KEY campaign_id(campaign_id), KEY created_at(created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('codes')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, campaign_id BIGINT UNSIGNED NOT NULL, batch_id BIGINT UNSIGNED NOT NULL,
+            serial_number VARCHAR(64) NOT NULL, child_code VARCHAR(191) NOT NULL, normalized_code VARCHAR(191) NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'active', expires_at DATETIME NULL, metadata_json LONGTEXT NULL,
+            created_at DATETIME NOT NULL, disabled_at DATETIME NULL, PRIMARY KEY(id), UNIQUE KEY normalized_code(normalized_code),
+            UNIQUE KEY serial_number_batch(batch_id,serial_number), KEY campaign_id(campaign_id), KEY batch_id(batch_id),
+            KEY status(status), KEY expires_at(expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('benefits')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, code_id BIGINT UNSIGNED NOT NULL, benefit_key VARCHAR(64) NOT NULL,
+            benefit_type VARCHAR(64) NOT NULL, title VARCHAR(191) NOT NULL, config_json LONGTEXT NULL,
+            max_uses INT UNSIGNED NOT NULL DEFAULT 1, used_count INT UNSIGNED NOT NULL DEFAULT 0,
+            reservation_count INT UNSIGNED NOT NULL DEFAULT 0, enabled TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, PRIMARY KEY(id), UNIQUE KEY code_benefit(code_id,benefit_key),
+            KEY benefit_type(benefit_type), KEY enabled(enabled)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('redemptions')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, benefit_id BIGINT UNSIGNED NOT NULL, code_id BIGINT UNSIGNED NOT NULL,
+            claimant_key CHAR(64) NOT NULL, claimant_type VARCHAR(16) NOT NULL, user_id BIGINT UNSIGNED NULL,
+            ip_hash CHAR(64) NULL, order_id BIGINT UNSIGNED NULL, token CHAR(64) NOT NULL, status VARCHAR(20) NOT NULL DEFAULT 'reserved',
+            channel VARCHAR(32) NOT NULL DEFAULT 'web', reserved_until DATETIME NULL, created_at DATETIME NOT NULL,
+            completed_at DATETIME NULL, released_at DATETIME NULL, details_json LONGTEXT NULL, PRIMARY KEY(id),
+            UNIQUE KEY token(token), KEY benefit_claimant(benefit_id,claimant_key), KEY code_id(code_id),
+            KEY order_id(order_id), KEY status(status), KEY reserved_until(reserved_until)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        $ddl[] = "CREATE TABLE IF NOT EXISTS {$this->table('audit')} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, actor_id BIGINT UNSIGNED NOT NULL DEFAULT 0, event_type VARCHAR(64) NOT NULL,
+            campaign_id BIGINT UNSIGNED NULL, batch_id BIGINT UNSIGNED NULL, code_id BIGINT UNSIGNED NULL,
+            details_json LONGTEXT NULL, created_at DATETIME NOT NULL, PRIMARY KEY(id), KEY event_type(event_type),
+            KEY campaign_id(campaign_id), KEY code_id(code_id), KEY created_at(created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+        foreach ($ddl as $sql) { if (!$db->query($sql)) { error_log('BZJ WC CC schema error: ' . $db->error); return; } }
+        if (!get_option(self::OPTION_SECRET)) add_option(self::OPTION_SECRET, wp_generate_password(64, true, true), '', false);
+        update_option(self::OPTION_SCHEMA, self::SCHEMA_VERSION, false);
+    }
+    private function prepare($sql, $args = array()) {
+        $db = $this->db(); if (is_wp_error($db)) return $db;
+        if (!$args) return $sql;
+        $stmt = $db->prepare($sql); if (!$stmt) return new WP_Error('sql_prepare', $db->error);
+        $types = ''; $values = array();
+        foreach ($args as $v) { if (is_int($v)) $types .= 'i'; elseif (is_float($v)) $types .= 'd'; else $types .= 's'; $values[] = $v; }
+        $refs = array(); foreach ($values as $i => &$value) $refs[$i] = &$value; unset($value);
+        call_user_func_array(array($stmt, 'bind_param'), array_merge(array($types), $refs));
+        return $stmt;
+    }
+    private function query($sql, $args = array()) {
+        $db = $this->db(); if (is_wp_error($db)) return $db;
+        $stmt = $this->prepare($sql, $args); if (is_wp_error($stmt)) return $stmt;
+        if (is_string($stmt)) return $db->query($stmt);
+        if (!$stmt->execute()) { $err = $stmt->error; $stmt->close(); return new WP_Error('sql_execute', $err); }
+        return $stmt;
+    }
+    private function rows($sql, $args = array()) {
+        $r = $this->query($sql, $args); if (is_wp_error($r) || !$r) return array();
+        if ($r instanceof mysqli_stmt) { $result = $r->get_result(); $out = $result ? $result->fetch_all(MYSQLI_ASSOC) : array(); $r->close(); return $out; }
+        if ($r instanceof mysqli_result) { $out = $r->fetch_all(MYSQLI_ASSOC); $r->free(); return $out; }
+        return array();
+    }
+    private function row($sql, $args = array()) { $r = $this->rows($sql, $args); return $r ? $r[0] : null; }
+    private function audit($event, $campaign = null, $batch = null, $code = null, $details = array()) {
+        $this->query("INSERT INTO {$this->table('audit')} (actor_id,event_type,campaign_id,batch_id,code_id,details_json,created_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())",
+            array(get_current_user_id(), $event, $campaign, $batch, $code, wp_json_encode($details)));
+    }
+    public function coupon_metabox() {
+        add_meta_box('bzj-wc-cc', 'Buzzjuice Child Codes', array($this, 'render_coupon_box'), 'shop_coupon', 'normal', 'high');
+    }
+    public function render_coupon_box($post) {
+        if (!current_user_can('manage_woocommerce')) return;
+        wp_nonce_field(self::NONCE, self::NONCE);
+        $c = $this->row("SELECT * FROM {$this->table('campaigns')} WHERE coupon_id=?", array((int)$post->ID));
+        $defaults = array('campaign_name'=>'','enabled'=>0,'block_parent'=>1,'code_format'=>'suffix','code_length'=>7,'separator'=>'-','alphabet'=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789','default_uses'=>1,'code_expiry'=>'');
+        $c = array_merge($defaults, $c ?: array());
+        echo '<p>Child codes inherit the parent coupon discount. Benefits are accounted independently.</p><table class="form-table"><tbody>';
+        $this->admin_field('campaign_name','Campaign name',$c['campaign_name'],'text');
+        $this->admin_checkbox('enabled','Enable child codes',$c['enabled']);
+        $this->admin_checkbox('block_parent','Block use of parent code',$c['block_parent']);
+        echo '<tr><th><label for="bzj_code_format">Code arrangement</label></th><td><select id="bzj_code_format" name="bzj_cc[code_format]">';
+        foreach (array('suffix'=>'Suffix','prefix'=>'Prefix','independent'=>'Independent') as $v=>$label) echo '<option value="'.esc_attr($v).'" '.selected($c['code_format'],$v,false).'>'.esc_html($label).'</option>';
+        echo '</select></td></tr>';
+        $this->admin_field('code_length','Random portion length',$c['code_length'],'number',array('min'=>4,'max'=>32));
+        $this->admin_field('separator','Separator (blank = gapless)',$c['separator'],'text');
+        $this->admin_field('alphabet','Allowed characters',$c['alphabet'],'text');
+        $this->admin_field('default_uses','Default uses per benefit (0 = unlimited)',$c['default_uses'],'number',array('min'=>0));
+        $this->admin_field('code_expiry','Default expiry (UTC, YYYY-MM-DD HH:MM:SS)',$c['code_expiry'],'text');
+        $settings = !empty($c['settings_json']) ? (json_decode($c['settings_json'], true) ?: array()) : array();
+        $selected_posts = array_map('absint', (array)($settings['content_post_ids'] ?? array()));
+        $posts = get_posts(array('post_type'=>array('page','post'),'post_status'=>'publish','numberposts'=>500,'orderby'=>'title','order'=>'ASC'));
+        echo '<tr><th><label for="bzj_content_post_ids">Content gated by codes</label></th><td><select multiple size=8 style="min-width:320px" id="bzj_content_post_ids" name="bzj_cc[content_post_ids][]">';
+        foreach($posts as $p) echo '<option value="'.(int)$p->ID.'" '.selected(in_array((int)$p->ID,$selected_posts,true),true,false).'>'.esc_html($p->post_title).' (#'.(int)$p->ID.')</option>';
+        echo '</select><p class="description">Select pages/posts unlocked by each generated code. Each code receives an independent access benefit for every selected item.</p></td></tr>';
+        echo '</tbody></table><p class="description">Saving this coupon updates campaign settings only. Existing codes are never regenerated or overwritten.</p>';
+        $addon_tabs=apply_filters('bzj_wc_cc_coupon_tabs',array(),(int)$post->ID,$this);
+        if(is_array($addon_tabs) && $addon_tabs){echo '<h3>Child-code integrations</h3><div class="bzj-cc-addon-tabs">';foreach($addon_tabs as $tab_key=>$tab){$tab_title=sanitize_text_field($tab['title']??$tab_key);echo '<section class="bzj-cc-addon-tab"><h4>'.esc_html($tab_title).'</h4>';if(!empty($tab['render']) && is_callable($tab['render']))call_user_func($tab['render'],(int)$post->ID,$this);echo '</section>'; }echo '</div>';}
+        $batches = $this->rows("SELECT id,batch_code,generated_count,created_at FROM {$this->table('batches')} WHERE campaign_id=(SELECT id FROM {$this->table('campaigns')} WHERE coupon_id=? LIMIT 1) ORDER BY id DESC LIMIT 10", array((int)$post->ID));
+        if ($batches) { echo '<h4>Recent batches</h4><ul>'; foreach ($batches as $b) echo '<li>'.esc_html($b['batch_code']).' — '.(int)$b['generated_count'].' codes — '.esc_html($b['created_at']).'</li>'; echo '</ul>'; }
+    }
+    private function admin_field($name,$label,$value,$type='text',$attrs=array()) {
+        echo '<tr><th><label for="bzj_'.$name.'">'.esc_html($label).'</label></th><td><input class="regular-text" id="bzj_'.$name.'" name="bzj_cc['.esc_attr($name).']" type="'.esc_attr($type).'" value="'.esc_attr($value).'"';
+        foreach ($attrs as $k=>$v) echo ' '.esc_attr($k).'="'.esc_attr($v).'"'; echo '></td></tr>';
+    }
+    private function admin_checkbox($name,$label,$value) { echo '<tr><th>'.esc_html($label).'</th><td><label><input type="checkbox" name="bzj_cc['.esc_attr($name).']" value="1" '.checked((int)$value,1,false).'> Enable</label></td></tr>'; }
+    public function save_coupon($post_id,$post) {
+        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
+        if (wp_is_post_revision($post_id) || !current_user_can('manage_woocommerce',$post_id)) return;
+        if (empty($_POST[self::NONCE]) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST[self::NONCE])),self::NONCE)) return;
+        $raw = isset($_POST['bzj_cc']) ? wp_unslash($_POST['bzj_cc']) : array();
+        $coupon = new WC_Coupon($post_id); $parent = $coupon->get_code();
+        $data = array(
+            'campaign_name'=>sanitize_text_field($raw['campaign_name'] ?? ''), 'enabled'=>empty($raw['enabled'])?0:1,
+            'block_parent'=>empty($raw['block_parent'])?0:1, 'code_format'=>in_array(($raw['code_format']??''),array('suffix','prefix','independent'),true)?$raw['code_format']:'suffix',
+            'code_length'=>max(4,min(32,absint($raw['code_length']??7))), 'separator'=>sanitize_text_field($raw['separator']??'-'),
+            'alphabet'=>preg_replace('/[^A-Za-z0-9]/','',(string)($raw['alphabet']??'ABCDEFGHJKLMNPQRSTUVWXYZ23456789')),
+            'default_uses'=>max(0,absint($raw['default_uses']??1)), 'code_expiry'=>!empty($raw['code_expiry'])?gmdate('Y-m-d H:i:s',strtotime(sanitize_text_field($raw['code_expiry']).' UTC')):null,
+            'settings_json'=>wp_json_encode(array('content_post_ids'=>array_values(array_filter(array_map('absint',(array)($raw['content_post_ids']??array()))))))
+        );
+        if (strlen($data['alphabet']) < 2) $data['alphabet']='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        $existing = $this->row("SELECT id FROM {$this->table('campaigns')} WHERE coupon_id=?",array((int)$post_id));
+        if ($existing) {
+            $this->query("UPDATE {$this->table('campaigns')} SET parent_code=?,campaign_name=?,enabled=?,block_parent=?,code_format=?,code_length=?,separator=?,alphabet=?,default_uses=?,code_expiry=?,settings_json=?,updated_at=UTC_TIMESTAMP() WHERE coupon_id=?",
+                array($parent,$data['campaign_name'],$data['enabled'],$data['block_parent'],$data['code_format'],$data['code_length'],$data['separator'],$data['alphabet'],$data['default_uses'],$data['code_expiry'],$data['settings_json'],$post_id));
+            $campaign_id=(int)$existing['id'];
+        } else {
+            $this->query("INSERT INTO {$this->table('campaigns')} (coupon_id,parent_code,campaign_name,enabled,block_parent,code_format,code_length,separator,alphabet,default_uses,code_expiry,settings_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+                array($post_id,$parent,$data['campaign_name'],$data['enabled'],$data['block_parent'],$data['code_format'],$data['code_length'],$data['separator'],$data['alphabet'],$data['default_uses'],$data['code_expiry'],$data['settings_json']));
+            $db=$this->db(); $campaign_id=$db instanceof mysqli?(int)$db->insert_id:0;
+        }
+        update_post_meta($post_id,'_bzj_wc_cc_enabled',(int)$data['enabled']);
+        update_post_meta($post_id,'_bzj_wc_cc_block_parent',(int)$data['block_parent']);
+        if ($campaign_id) $this->audit('campaign_saved',$campaign_id,null,null,array('coupon_id'=>$post_id,'enabled'=>$data['enabled']));
+    }
+    public function admin_menu() {
+        add_submenu_page('buzzjuice','Child Codes','Child Codes','manage_woocommerce','bzj-wc-child-codes',array($this,'render_dashboard'));
+    }
+    public function render_dashboard() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Insufficient permissions.');
+        $db=$this->db(); echo '<div class="wrap"><h1>Buzzjuice Child Codes</h1>';
+        if (is_wp_error($db)) { echo '<div class="notice notice-error"><p>'.esc_html($db->get_error_message()).'</p></div></div>'; return; }
+        $campaigns=$this->rows("SELECT c.*, (SELECT COUNT(*) FROM {$this->table('codes')} x WHERE x.campaign_id=c.id) AS code_count FROM {$this->table('campaigns')} c ORDER BY c.id DESC");
+        $counts=$this->row("SELECT COUNT(*) total, SUM(status='active') active, SUM(status='disabled') disabled FROM {$this->table('codes')}");
+        echo '<p><strong>Total codes:</strong> '.(int)($counts['total']??0).' &nbsp; <strong>Available:</strong> '.(int)($counts['active']??0).' &nbsp; <strong>Disabled:</strong> '.(int)($counts['disabled']??0).'</p>';
+        echo '<h2>Campaigns</h2><table class="widefat striped"><thead><tr><th>Campaign</th><th>Parent coupon</th><th>Enabled</th><th>Codes</th><th>Actions</th></tr></thead><tbody>';
+        foreach ($campaigns as $c) { $url=admin_url('post.php?post='.(int)$c['coupon_id'].'&action=edit'); echo '<tr><td>'.esc_html($c['campaign_name']).'</td><td><a href="'.esc_url($url).'">'.esc_html($c['parent_code']).'</a></td><td>'.((int)$c['enabled']?'Yes':'No').'</td><td>'.(int)$c['code_count'].'</td><td><a href="'.esc_url(add_query_arg(array('page'=>'bzj-wc-child-codes','campaign'=>(int)$c['id']),admin_url('admin.php'))).'">Manage codes</a></td></tr>'; }
+        if (!$campaigns) echo '<tr><td colspan="5">No campaigns configured. Edit a WooCommerce coupon and enable Child Codes.</td></tr>';
+        echo '</tbody></table>';
+        $campaign_id=absint($_GET['campaign']??0); if ($campaign_id) $this->render_campaign_inventory($campaign_id);
+        echo '<h2>System status</h2><p>Schema '.esc_html(self::SCHEMA_VERSION).' · IAPD database verified · Core '.esc_html(self::VERSION).'</p></div>';
+    }
+    private function render_campaign_inventory($campaign_id) {
+        $campaign=$this->row("SELECT * FROM {$this->table('campaigns')} WHERE id=?",array($campaign_id)); if (!$campaign) return;
+        $page=max(1,absint($_GET['paged']??1)); $per=absint($_GET['per_page']??50); if (!in_array($per,array(25,50,100,250),true)) $per=50;
+        $status=sanitize_key($_GET['status']??''); $where='campaign_id=?'; $args=array($campaign_id); if (in_array($status,array('active','disabled'),true)) {$where.=' AND status=?';$args[]=$status;}
+        $total=$this->row("SELECT COUNT(*) n FROM {$this->table('codes')} WHERE $where",$args); $n=(int)($total['n']??0); $offset=($page-1)*$per;
+        $args2=$args; $args2[]=$per; $args2[]=$offset;
+        $codes=$this->rows("SELECT * FROM {$this->table('codes')} WHERE $where ORDER BY id DESC LIMIT ? OFFSET ?",$args2);
+        echo '<hr><h2>Inventory: '.esc_html($campaign['campaign_name']).'</h2>';
+        echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">'; wp_nonce_field(self::NONCE); echo '<input type="hidden" name="action" value="bzj_wc_cc_generate"><input type="hidden" name="campaign_id" value="'.$campaign_id.'">';
+        echo '<label>Quantity <input type="number" name="quantity" min="1" max="50000" value="100" required></label> <label>Batch notes <input type="text" name="notes" maxlength="500"></label> <button class="button button-primary">Generate batch</button></form>';
+        echo '<p><a class="button" href="'.esc_url(wp_nonce_url(admin_url('admin-post.php?action=bzj_wc_cc_export&campaign_id='.$campaign_id),self::NONCE)).'">Export campaign CSV</a></p>';
+        echo '<form method="get"><input type="hidden" name="page" value="bzj-wc-child-codes"><input type="hidden" name="campaign" value="'.$campaign_id.'"><select name="status"><option value="">All statuses</option><option value="active" '.selected($status,'active',false).'>Active</option><option value="disabled" '.selected($status,'disabled',false).'>Disabled</option></select> <select name="per_page">'; foreach(array(25,50,100,250) as $v) echo '<option '.selected($per,$v,false).' value="'.$v.'">'.$v.' per page</option>'; echo '</select> <button class="button">Filter</button></form>';
+        echo '<table class="widefat striped"><thead><tr><th>Serial</th><th>Code</th><th>Status</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Action</th></tr></thead><tbody>';
+        foreach($codes as $code) { echo '<tr><td>'.esc_html($code['serial_number']).'</td><td><code>'.esc_html($code['child_code']).'</code></td><td>'.esc_html($code['status']).'</td><td>'.esc_html($code['created_at']).'</td><td>'.esc_html($code['expires_at']??'—').'</td><td><form style="display:inline" method="post" action="'.esc_url(admin_url('admin-post.php')).'">'; wp_nonce_field(self::NONCE); echo '<input type="hidden" name="action" value="bzj_wc_cc_status"><input type="hidden" name="code_id" value="'.(int)$code['id'].'"><input type="hidden" name="campaign_id" value="'.$campaign_id.'"><input type="hidden" name="status" value="'.($code['status']==='active'?'disabled':'active').'"><button class="button">'.($code['status']==='active'?'Disable':'Enable').'</button></form></td></tr>'; }
+        if (!$codes) echo '<tr><td colspan="6">No codes in this view.</td></tr>'; echo '</tbody></table>';
+        $pages=max(1,(int)ceil($n/$per)); echo '<p>Page '.$page.' of '.$pages.' · '.$n.' codes</p><div class="tablenav"><div class="tablenav-pages">';
+        for($p=max(1,$page-3);$p<=min($pages,$page+3);$p++) echo ' <a class="button '.($p===$page?'button-primary':'').'" href="'.esc_url(add_query_arg(array('page'=>'bzj-wc-child-codes','campaign'=>$campaign_id,'paged'=>$p,'per_page'=>$per,'status'=>$status),admin_url('admin.php'))).'">'.$p.'</a> ';
+        echo '</div></div>';
+    }
+    public function handle_generate() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden'); check_admin_referer(self::NONCE);
+        $campaign_id=absint($_POST['campaign_id']??0); $qty=max(1,min(50000,absint($_POST['quantity']??0))); $campaign=$this->row("SELECT * FROM {$this->table('campaigns')} WHERE id=?",array($campaign_id));
+        if (!$campaign || !(int)$campaign['enabled']) wp_die('Campaign is missing or disabled.');
+        $db=$this->db(); if (is_wp_error($db)) wp_die(esc_html($db->get_error_message()));
+        $batch_code='B'.gmdate('ymd').'-'.strtoupper(bin2hex(random_bytes(4)));
+        $notes=sanitize_textarea_field(wp_unslash($_POST['notes']??''));
+        $this->query("INSERT INTO {$this->table('batches')} (campaign_id,batch_code,requested_count,notes,expires_at,created_by,created_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())",array($campaign_id,$batch_code,$qty,$notes,$campaign['code_expiry'],get_current_user_id()));
+        $batch_id=(int)$db->insert_id; $made=0;
+        $campaign_settings=json_decode($campaign['settings_json']??'',true)?:array();
+        $benefits=array(array('key'=>'woocommerce_discount','type'=>'woocommerce_discount','title'=>'WooCommerce discount','max_uses'=>(int)$campaign['default_uses'],'config'=>array()));
+        foreach((array)($campaign_settings['content_post_ids']??array()) as $post_id){$post_id=absint($post_id);if($post_id && get_post($post_id))$benefits[]=array('key'=>'content_'.$post_id,'type'=>'content_access','title'=>'Access: '.get_the_title($post_id),'max_uses'=>(int)$campaign['default_uses'],'config'=>array('post_id'=>$post_id,'url'=>get_permalink($post_id)));}
+        $benefits=apply_filters('bzj_wc_cc_default_benefits',$benefits,$campaign);
+        $attempts=0;
+        while($made<$qty && $attempts<($qty*12)) {
+            $attempts++;$raw=$this->random_chars((int)$campaign['code_length'],(string)$campaign['alphabet']);
+            $child=$campaign['code_format']==='independent'?$raw:($campaign['code_format']==='prefix'?$raw.$campaign['separator'].$campaign['parent_code']:$campaign['parent_code'].$campaign['separator'].$raw);
+            $norm=strtolower(wc_clean($child));
+            if (wc_get_coupon_id_by_code($child) || $norm===strtolower((string)$campaign['parent_code'])) continue;
+            $serial=sprintf('%06d',$made+1);$db->begin_transaction();
+            $ins=$this->query("INSERT IGNORE INTO {$this->table('codes')} (campaign_id,batch_id,serial_number,child_code,normalized_code,status,expires_at,created_at) VALUES (?,?,?,?,?,'active',?,UTC_TIMESTAMP())",array($campaign_id,$batch_id,$serial,$child,$norm,$campaign['code_expiry']));
+            if (is_wp_error($ins) || !$ins || ($ins instanceof mysqli_stmt && $ins->affected_rows!==1)) { $db->rollback(); continue; }
+            $code_id=(int)$db->insert_id; $ok=true;
+            foreach($benefits as $b) {
+                $key=sanitize_key($b['key']??$b['type']); $type=sanitize_key($b['type']??'custom'); $title=sanitize_text_field($b['title']??$type); $max=max(0,(int)($b['max_uses']??1));
+                $q=$this->query("INSERT INTO {$this->table('benefits')} (code_id,benefit_key,benefit_type,title,config_json,max_uses,created_at,updated_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())",array($code_id,$key,$type,$title,wp_json_encode($b['config']??array()),$max));
+                if (is_wp_error($q) || !$q) {$ok=false;break;}
+            }
+            if($ok){$db->commit();$made++;}else{$db->rollback();}
+        }
+        $this->query("UPDATE {$this->table('batches')} SET generated_count=? WHERE id=?",array($made,$batch_id));
+        $this->audit('batch_generated',$campaign_id,$batch_id,null,array('requested'=>$qty,'generated'=>$made));
+        wp_safe_redirect(add_query_arg(array('page'=>'bzj-wc-child-codes','campaign'=>$campaign_id,'generated'=>$made),admin_url('admin.php'))); exit;
+    }
+    private function redemption_page_url() {
+        $pages=get_posts(array('post_type'=>'page','post_status'=>'publish','numberposts'=>1,'s'=>'[bzj_wc_child_code_redeem]'));
+        if($pages)return get_permalink($pages[0]->ID);
+        return home_url('/redeem/');
+    }
+    private function random_chars($length,$alphabet) {
+        $alphabet=preg_split('//u',$alphabet,-1,PREG_SPLIT_NO_EMPTY); $max=count($alphabet)-1; $out='';
+        for($i=0;$i<$length;$i++) $out.=$alphabet[random_int(0,$max)]; return $out;
+    }
+    public function handle_export() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden'); check_admin_referer(self::NONCE);
+        $campaign=absint($_GET['campaign_id']??0); $batch=absint($_GET['batch_id']??0);
+        $where='campaign_id=?';$args=array($campaign); if($batch){$where.=' AND batch_id=?';$args[]=$batch;}
+        $rows=$this->rows("SELECT c.serial_number,c.child_code,b.batch_code,ca.campaign_name,ca.parent_code,c.expires_at,c.status FROM {$this->table('codes')} c JOIN {$this->table('batches')} b ON b.id=c.batch_id JOIN {$this->table('campaigns')} ca ON ca.id=c.campaign_id WHERE $where ORDER BY c.batch_id,c.id",$args);
+        if(!$rows) wp_die('No matching codes found.');
+        nocache_headers(); header('Content-Type: text/csv; charset=utf-8'); header('Content-Disposition: attachment; filename="buzzjuice-child-codes-'.gmdate('Ymd-His').'.csv"');
+        $out=fopen('php://output','w'); fwrite($out,"\xEF\xBB\xBF"); fputcsv($out,array('serial_number','child_code','campaign_name','batch_code','coupon_code','redemption_url','expires_at_utc','status'));
+        foreach($rows as $r){$url=add_query_arg('code',$r['child_code'],$this->redemption_page_url());fputcsv($out,array($r['serial_number'],$r['child_code'],$r['campaign_name'],$r['batch_code'],$r['parent_code'],$url,$r['expires_at'],$r['status']));} fclose($out); exit;
+    }
+    public function handle_status() {
+        if (!current_user_can('manage_woocommerce')) wp_die('Forbidden'); check_admin_referer(self::NONCE);
+        $id=absint($_POST['code_id']??0);$status=($_POST['status']??'')==='disabled'?'disabled':'active';
+        $this->query("UPDATE {$this->table('codes')} SET status=?,disabled_at=IF(?='disabled',UTC_TIMESTAMP(),NULL) WHERE id=?",array($status,$status,$id));
+        $this->audit('code_status_changed',null,null,$id,array('status'=>$status)); wp_safe_redirect(wp_get_referer()?:admin_url('admin.php?page=bzj-wc-child-codes'));exit;
+    }
+    private function claimant() {
+        $uid=get_current_user_id(); $ip=$this->client_ip(); $secret=(string)get_option(self::OPTION_SECRET,'');
+        $iphash=$ip?hash_hmac('sha256',$ip,$secret):null;
+        if($uid) return array('key'=>hash_hmac('sha256','user:'.$uid,$secret),'type'=>'user','user_id'=>$uid,'ip_hash'=>$iphash);
+        return array('key'=>hash_hmac('sha256','ip:'.($ip?:'unknown'),$secret),'type'=>'guest','user_id'=>null,'ip_hash'=>$iphash);
+    }
+    private function client_ip() {
+        // Never trust arbitrary X-Forwarded-For. Integrators may provide a validated proxy resolver.
+        $ip=apply_filters('bzj_wc_cc_client_ip',$_SERVER['REMOTE_ADDR']??''); return filter_var($ip,FILTER_VALIDATE_IP)?$ip:'';
+    }
+    public function reserve_benefit($code_id,$benefit_id,$channel='web',$order_id=null,$ttl=1800) {
+        $db=$this->db();if(is_wp_error($db))return $db;$claim=$this->claimant();if($claim['type']==='guest' && empty($claim['ip_hash']))return new WP_Error('guest_identity_unavailable','Guest redemption requires a valid client IP address.');$db->begin_transaction();
+        try {
+            $stmt=$db->prepare("SELECT b.*,c.status code_status,c.expires_at code_expiry,ca.enabled campaign_enabled FROM {$this->table('benefits')} b JOIN {$this->table('codes')} c ON c.id=b.code_id JOIN {$this->table('campaigns')} ca ON ca.id=c.campaign_id WHERE b.id=? AND b.code_id=? FOR UPDATE");
+            $stmt->bind_param('ii',$benefit_id,$code_id);$stmt->execute();$b=$stmt->get_result()->fetch_assoc();$stmt->close();
+            if(!$b || !$b['enabled'] || $b['code_status']!=='active' || !(int)$b['campaign_enabled']) throw new Exception('This code, campaign or benefit is unavailable.');
+            if($b['code_expiry'] && strtotime($b['code_expiry'].' UTC')<time()) throw new Exception('This code has expired.');
+            $db->query("UPDATE {$this->table('redemptions')} SET status='released',released_at=UTC_TIMESTAMP() WHERE benefit_id=".(int)$benefit_id." AND status='reserved' AND reserved_until < UTC_TIMESTAMP()");
+            $stmt=$db->prepare("SELECT COUNT(*) n FROM {$this->table('redemptions')} WHERE benefit_id=? AND status IN ('reserved','completed')");$stmt->bind_param('i',$benefit_id);$stmt->execute();$used=(int)$stmt->get_result()->fetch_assoc()['n'];$stmt->close();
+            if((int)$b['max_uses']>0 && $used >= (int)$b['max_uses']) throw new Exception('This benefit has reached its usage limit.');
+            $stmt=$db->prepare("SELECT id FROM {$this->table('redemptions')} WHERE benefit_id=? AND claimant_key=? AND status IN ('reserved','completed') LIMIT 1");$stmt->bind_param('is',$benefit_id,$claim['key']);$stmt->execute();$dup=$stmt->get_result()->fetch_assoc();$stmt->close();
+            if($dup) throw new Exception('This claimant has already used or reserved this benefit.');
+            $token=bin2hex(random_bytes(32));$until=gmdate('Y-m-d H:i:s',time()+max(60,(int)$ttl));$uid=$claim['user_id'];$iphash=$claim['ip_hash'];
+            $stmt=$db->prepare("INSERT INTO {$this->table('redemptions')} (benefit_id,code_id,claimant_key,claimant_type,user_id,ip_hash,order_id,token,status,channel,reserved_until,created_at) VALUES (?,?,?,?,?,?,?,?, 'reserved',?,?,UTC_TIMESTAMP())");
+            $stmt->bind_param('iissisisss',$benefit_id,$code_id,$claim['key'],$claim['type'],$uid,$iphash,$order_id,$token,$channel,$until);$stmt->execute();$stmt->close();
+            $db->query("UPDATE {$this->table('benefits')} SET reservation_count=reservation_count+1,updated_at=UTC_TIMESTAMP() WHERE id=".(int)$benefit_id);
+            $db->commit();return array('token'=>$token,'benefit'=>$b,'claimant'=>$claim);
+        } catch(Throwable $e){$db->rollback();return new WP_Error('redemption_denied',$e->getMessage());}
+    }
+    public function complete_redemption($token,$details=array()) {
+        $db=$this->db();if(is_wp_error($db))return $db;$token=sanitize_text_field($token);$db->begin_transaction();
+        $stmt=$db->prepare("SELECT * FROM {$this->table('redemptions')} WHERE token=? FOR UPDATE");$stmt->bind_param('s',$token);$stmt->execute();$r=$stmt->get_result()->fetch_assoc();$stmt->close();
+        if(!$r || $r['status']!=='reserved'){$db->rollback();return new WP_Error('invalid_reservation','Reservation is not active.');}
+        $stmt=$db->prepare("UPDATE {$this->table('redemptions')} SET status='completed',completed_at=UTC_TIMESTAMP(),reserved_until=NULL,details_json=? WHERE id=? AND status='reserved'");$json=wp_json_encode($details);$stmt->bind_param('si',$json,$r['id']);$stmt->execute();$changed=$stmt->affected_rows;$stmt->close();
+        if(!$changed){$db->rollback();return new WP_Error('redemption_race','Redemption could not be finalized.');}
+        $db->query("UPDATE {$this->table('benefits')} SET used_count=used_count+1,reservation_count=GREATEST(0,reservation_count-1),updated_at=UTC_TIMESTAMP() WHERE id=".(int)$r['benefit_id']);
+        $db->commit();$this->audit('benefit_redeemed',null,null,(int)$r['code_id'],array('benefit_id'=>(int)$r['benefit_id'],'channel'=>$r['channel']));
+        do_action('bzj_wc_cc_after_redemption',$r,$details,$this);return true;
+    }
+    public function release_redemption($token,$reason='released') {
+        $db=$this->db();if(is_wp_error($db))return $db;$db->begin_transaction();$stmt=$db->prepare("SELECT * FROM {$this->table('redemptions')} WHERE token=? FOR UPDATE");$stmt->bind_param('s',$token);$stmt->execute();$r=$stmt->get_result()->fetch_assoc();$stmt->close();
+        if(!$r || $r['status']!=='reserved'){$db->rollback();return false;}
+        $stmt=$db->prepare("UPDATE {$this->table('redemptions')} SET status='released',released_at=UTC_TIMESTAMP(),details_json=? WHERE id=?");$j=wp_json_encode(array('reason'=>$reason));$stmt->bind_param('si',$j,$r['id']);$stmt->execute();$stmt->close();$db->query("UPDATE {$this->table('benefits')} SET reservation_count=GREATEST(0,reservation_count-1) WHERE id=".(int)$r['benefit_id']);$db->commit();return true;
+    }
+    private function code_record($code) {
+        $norm=strtolower(wc_clean(trim((string)$code)));
+        return $this->row("SELECT c.*,ca.coupon_id,ca.parent_code,ca.campaign_name,ca.enabled campaign_enabled FROM {$this->table('codes')} c JOIN {$this->table('campaigns')} ca ON ca.id=c.campaign_id WHERE c.normalized_code=? LIMIT 1",array($norm));
+    }
+    public function redemption_shortcode($atts=array()) {
+        $atts=shortcode_atts(array('title'=>'Redeem your code'),$atts,'bzj_wc_child_code_redeem');$message='';$code='';$record=null;$benefits=array();
+        if(isset($_POST['bzj_cc_redeem_submit'])) {
+            if(empty($_POST['bzj_cc_redeem_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['bzj_cc_redeem_nonce'])),'bzj_cc_redeem')) $message='Security check failed.';
+            else {$code=sanitize_text_field(wp_unslash($_POST['bzj_child_code']??''));$record=$this->code_record($code);if(!$record || $record['status']!=='active' || !(int)$record['campaign_enabled'])$message='The code is invalid, disabled or unavailable.';else $benefits=$this->rows("SELECT * FROM {$this->table('benefits')} WHERE code_id=? AND enabled=1 ORDER BY id",array((int)$record['id']));}
+        } elseif(!empty($_GET['code'])) {$code=sanitize_text_field(wp_unslash($_GET['code']));$record=$this->code_record($code);if($record && $record['status']==='active' && (int)$record['campaign_enabled'])$benefits=$this->rows("SELECT * FROM {$this->table('benefits')} WHERE code_id=? AND enabled=1 ORDER BY id",array((int)$record['id']));}
+        ob_start();echo '<section class="bzj-cc-redemption"><h2>'.esc_html($atts['title']).'</h2>';
+        if($message)echo '<p role="alert">'.esc_html($message).'</p>';
+        if(!$record || !$benefits){echo '<form method="post">'.wp_nonce_field('bzj_cc_redeem','bzj_cc_redeem_nonce',true,false).'<label>Child code <input name="bzj_child_code" required autocomplete="off" value="'.esc_attr($code).'"></label> <button type="submit" name="bzj_cc_redeem_submit" value="1">Check code</button></form>';} else {
+            echo '<h3>'.esc_html($record['campaign_name']).'</h3><p>Code: <strong>'.esc_html($record['child_code']).'</strong></p><p>Created: '.esc_html($record['created_at']).' UTC · Expires: '.esc_html($record['expires_at']?:'No individual expiry').'</p>';
+            $coupon=new WC_Coupon((int)$record['coupon_id']);$this->render_coupon_terms($coupon);
+            echo '<h3>Benefits</h3><ul>';
+            foreach($benefits as $b){$max=(int)$b['max_uses'];$used=(int)$b['used_count'];$available=$max===0?'Unlimited':max(0,$max-$used-(int)$b['reservation_count']);echo '<li><strong>'.esc_html($b['title']).'</strong> — '.esc_html($available).' uses available';
+                if($b['benefit_type']==='woocommerce_discount')echo ' · Apply the code at WooCommerce checkout: <code>'.esc_html($record['child_code']).'</code>';
+                elseif($b['benefit_type']==='content_access'){$cfg=json_decode($b['config_json'],true)?:array();$url=!empty($cfg['url'])?$cfg['url']:'';if($url)echo ' · <a href="'.esc_url(add_query_arg('bzj_access_code',$record['child_code'],$url)).'">Open content</a>';}
+                else echo ' · Redemption provider: '.esc_html($b['benefit_type']);echo '</li>';}
+            echo '</ul><p>Each benefit has its own usage allowance. Redeeming one does not consume the others.</p>';
+        } echo '</section>';return ob_get_clean();
+    }
+    private function render_coupon_terms($coupon) {
+        if(!$coupon || !$coupon->get_id())return;$types=wc_get_coupon_types();$type=$coupon->get_discount_type();$amount=$coupon->get_amount();$formatted=$type==='percent'?wc_format_localized_decimal($amount).'%':wp_strip_all_tags(wc_price((float)$amount));
+        echo '<div class="bzj-cc-coupon-terms"><h3>Coupon offer</h3><dl><dt>Discount</dt><dd>'.esc_html($types[$type]??$type).' — '.esc_html($formatted).'</dd>'; 
+        echo '<dt>Free shipping</dt><dd>'.($coupon->get_free_shipping()?'Yes':'No').'</dd>';
+        foreach(array('minimum_amount'=>'Minimum spend','maximum_amount'=>'Maximum spend') as $method=>$label){$v=$coupon->{'get_'.$method}();if($v!=='' && (float)$v>0)echo '<dt>'.esc_html($label).'</dt><dd>'.wp_kses_post(wc_price((float)$v)).'</dd>';}
+        echo '<dt>Sale items excluded</dt><dd>'.($coupon->get_exclude_sale_items()?'Yes':'No').'</dd><dt>Individual use</dt><dd>'.($coupon->get_individual_use()?'Yes':'No').'</dd>';
+        if($coupon->get_usage_limit())echo '<dt>Parent coupon usage limit</dt><dd>'.(int)$coupon->get_usage_limit().'</dd>';
+        if($coupon->get_usage_limit_per_user())echo '<dt>Per-user limit</dt><dd>'.(int)$coupon->get_usage_limit_per_user().'</dd>';
+        if($coupon->get_date_expires())echo '<dt>Coupon expiry</dt><dd>'.esc_html($coupon->get_date_expires()->date_i18n(get_option('date_format'))).'</dd>';
+        $emails=$coupon->get_email_restrictions();if($emails)echo '<dt>Email restrictions</dt><dd>'.esc_html(implode(', ',$emails)).'</dd>';
+        $product_ids=$coupon->get_product_ids();if($product_ids)echo '<dt>Eligible products</dt><dd>'.esc_html(implode(', ',array_map('get_the_title',$product_ids))).'</dd>';
+        $excluded_ids=$coupon->get_excluded_product_ids();if($excluded_ids)echo '<dt>Excluded products</dt><dd>'.esc_html(implode(', ',array_map('get_the_title',$excluded_ids))).'</dd>';
+        $cats=$coupon->get_product_categories();if($cats){$names=array_map(function($id){$t=get_term($id,'product_cat');return $t&&!is_wp_error($t)?$t->name:(string)$id;},$cats);echo '<dt>Eligible categories</dt><dd>'.esc_html(implode(', ',$names)).'</dd>';}
+        $excluded_cats=$coupon->get_excluded_product_categories();if($excluded_cats){$names=array_map(function($id){$t=get_term($id,'product_cat');return $t&&!is_wp_error($t)?$t->name:(string)$id;},$excluded_cats);echo '<dt>Excluded categories</dt><dd>'.esc_html(implode(', ',$names)).'</dd>';}
+        echo '</dl><p>Product, category, email and cart eligibility restrictions are additionally checked by WooCommerce against the actual cart and customer.</p></div>';
+    }
+    public function virtual_coupon_data($data,$code,$coupon) {
+        $record=$this->code_record($code);if(!$record)return $data;
+        if($record['status']!=='active' || !(int)$record['campaign_enabled'])return false;
+        $campaign=$this->row("SELECT * FROM {$this->table('campaigns')} WHERE id=?",array((int)$record['campaign_id']));if(!$campaign || !(int)$campaign['enabled'])return false;
+        $this->virtual_lookup[strtolower($code)]=$record;
+        $parent=new WC_Coupon((int)$record['coupon_id']);if(!$parent->get_id())return false;
+        $arr=$parent->get_data();unset($arr['id']);$arr['code']=$code;$arr['virtual']=true;
+        return apply_filters('bzj_wc_cc_virtual_coupon_data',$arr,$record,$parent);
+    }
+    public function validate_virtual_coupon($valid,$coupon,$discounts) {
+        if(!$valid)return false;
+        $parent_campaign=$this->row("SELECT enabled,block_parent FROM {$this->table('campaigns')} WHERE LOWER(parent_code)=LOWER(?) LIMIT 1",array($coupon->get_code()));
+        $parent_id=wc_get_coupon_id_by_code($coupon->get_code());
+        $parent_blocked=$parent_id && get_post_meta($parent_id,'_bzj_wc_cc_enabled',true) && get_post_meta($parent_id,'_bzj_wc_cc_block_parent',true);
+        if($parent_blocked || ($parent_campaign && (int)$parent_campaign['enabled'] && (int)$parent_campaign['block_parent']))return false;
+        $record=$this->code_record($coupon->get_code());if(!$record)return $valid;
+        if($record['status']!=='active' || !(int)$record['campaign_enabled'])return false;
+        $campaign=$this->row("SELECT * FROM {$this->table('campaigns')} WHERE id=?",array((int)$record['campaign_id']));if(!$campaign)return false;
+        $benefit=$this->row("SELECT * FROM {$this->table('benefits')} WHERE code_id=? AND benefit_type='woocommerce_discount' AND enabled=1 LIMIT 1",array((int)$record['id']));
+        if(!$benefit)return false;
+        $claim=$this->claimant();if($claim['type']==='guest' && empty($claim['ip_hash']))return false;
+        $already=$this->row("SELECT id,status,channel FROM {$this->table('redemptions')} WHERE benefit_id=? AND claimant_key=? AND status IN ('reserved','completed') ORDER BY id DESC LIMIT 1",array((int)$benefit['id'],$claim['key']));
+        if($already){if($already['status']==='reserved' && $already['channel']==='woocommerce_cart')return $valid;return false;}
+        $max=(int)$benefit['max_uses'];$used=(int)$benefit['used_count']+(int)$benefit['reservation_count'];if($max>0 && $used >= $max)return false;
+        return $valid;
+    }
+    public function reserve_cart_coupon($code) {
+        $record=$this->code_record($code);if(!$record)return;$b=$this->row("SELECT * FROM {$this->table('benefits')} WHERE code_id=? AND benefit_type='woocommerce_discount' AND enabled=1 LIMIT 1",array((int)$record['id']));if(!$b)return;
+        $key='bzj_cc_res_'.$record['id'];if(!WC()->session){if(WC()->cart)WC()->cart->remove_coupon($code);wc_add_notice('A WooCommerce session is required to reserve this child code.','error');return;}if(WC()->session->get($key))return;
+        $r=$this->reserve_benefit((int)$record['id'],(int)$b['id'],'woocommerce_cart',null,3600);if(!is_wp_error($r) && WC()->session)WC()->session->set($key,$r['token']);else { if(WC()->cart) WC()->cart->remove_coupon($code); wc_add_notice(is_wp_error($r)?$r->get_error_message():'Could not reserve this code.','error'); }
+    }
+    public function release_cart_coupon($code) {
+        $record=$this->code_record($code);if(!$record || !WC()->session)return;$key='bzj_cc_res_'.$record['id'];$token=WC()->session->get($key);if($token){$this->release_redemption($token,'coupon_removed');WC()->session->__unset($key);}
+    }
+    public function order_processed($order_id,$posted_data,$order) { $this->attach_order_reservations($order_id,$order); }
+    public function store_api_order_processed($order) { if($order instanceof WC_Order)$this->attach_order_reservations($order->get_id(),$order); }
+    private function attach_order_reservations($order_id,$order) {
+        if(!$order instanceof WC_Order)return;
+        foreach($order->get_coupon_codes() as $code){$record=$this->code_record($code);if(!$record)continue;$key='bzj_cc_res_'.$record['id'];$token=WC()->session?WC()->session->get($key):'';if($token){$db=$this->db();if($db instanceof mysqli){$stmt=$db->prepare("UPDATE {$this->table('redemptions')} SET order_id=?,channel='woocommerce_order',reserved_until=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 48 HOUR) WHERE token=? AND status='reserved'");$stmt->bind_param('is',$order_id,$token);$stmt->execute();$stmt->close();}$order->update_meta_data('_bzj_wc_cc_token_'.$record['id'],$token);if(WC()->session)WC()->session->__unset($key);}}
+        $order->save();
+    }
+    public function order_paid($order_id){$order=wc_get_order($order_id);if(!$order)return;foreach($order->get_meta_data() as $meta){if(strpos($meta->key,'_bzj_wc_cc_token_')===0 && $meta->value){$done=$this->complete_redemption($meta->value,array('order_id'=>(int)$order_id));if(!is_wp_error($done)){$code_id=absint(substr($meta->key,strlen('_bzj_wc_cc_token_')));$record=$this->row("SELECT ca.coupon_id FROM {$this->table('codes')} c JOIN {$this->table('campaigns')} ca ON ca.id=c.campaign_id WHERE c.id=?",array($code_id));if($record){$flag='_bzj_wc_cc_parent_usage_'.(int)$record['coupon_id'];if(!$order->get_meta($flag)){$parent=new WC_Coupon((int)$record['coupon_id']);if($parent->get_id()){$parent->increase_usage_count($order->get_billing_email(),$order);$order->update_meta_data($flag,'yes');$order->save();}}}}}}}
+    public function order_failed($order_id){$this->release_order_tokens($order_id,'order_failed');}
+    public function order_cancelled($order_id){$this->release_order_tokens($order_id,'order_cancelled');}
+    private function release_order_tokens($order_id,$reason){$order=wc_get_order($order_id);if(!$order)return;foreach($order->get_meta_data() as $meta){$k=$meta->key;if(strpos($k,'_bzj_wc_cc_token_')===0 && $meta->value)$this->release_redemption($meta->value,$reason);}}
+    public function order_refunded($order_id,$refund_id){$policy=apply_filters('bzj_wc_cc_restore_discount_on_refund',false,$order_id,$refund_id);if(!$policy)return;}
+    public function maybe_gate_content() {
+        if(is_admin() || !is_singular())return;$post_id=get_queried_object_id();
+        $benefits=$this->rows("SELECT b.id FROM {$this->table('benefits')} b JOIN {$this->table('codes')} c ON c.id=b.code_id JOIN {$this->table('campaigns')} ca ON ca.id=c.campaign_id WHERE b.benefit_type='content_access' AND b.enabled=1 AND c.status='active' AND ca.enabled=1 AND CAST(JSON_UNQUOTE(JSON_EXTRACT(b.config_json,'$.post_id')) AS UNSIGNED)=?",array($post_id));
+        if(!$benefits)return;$claim=$this->claimant();$allowed=false;foreach($benefits as $benefit){$used=$this->row("SELECT id FROM {$this->table('redemptions')} WHERE benefit_id=? AND claimant_key=? AND status='completed' LIMIT 1",array((int)$benefit['id'],$claim['key']));if($used){$allowed=true;break;}}if($allowed)return;
+        add_filter('the_content',function($content)use($post_id){if(get_queried_object_id()!==$post_id)return $content;return '<div class="bzj-cc-gate"><h2>Access required</h2><p>Enter your service-card code to unlock this content.</p>'.do_shortcode('[bzj_wc_child_code_gate post_id="'.(int)$post_id.'"]').'</div>';},999);
+    }
+    public function gate_shortcode($atts=array()) {
+        $atts=shortcode_atts(array('post_id'=>get_queried_object_id()),$atts,'bzj_wc_child_code_gate');$post_id=absint($atts['post_id']);$message='';
+        if(isset($_POST['bzj_cc_gate_submit'])) {
+            if(empty($_POST['bzj_cc_gate_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['bzj_cc_gate_nonce'])),'bzj_cc_gate_'.$post_id))$message='Security check failed.';
+            else {$record=$this->code_record(sanitize_text_field(wp_unslash($_POST['bzj_gate_code']??'')));$b=$record?$this->row("SELECT * FROM {$this->table('benefits')} WHERE code_id=? AND benefit_type='content_access' AND enabled=1",array((int)$record['id'])):null;$cfg=$b?json_decode($b['config_json'],true):array();if(!$record || $record['status']!=='active' || !$b || (int)($cfg['post_id']??0)!==$post_id)$message='This code is not valid for this content.';else{$r=$this->reserve_benefit((int)$record['id'],(int)$b['id'],'content_gate',null,300);if(is_wp_error($r))$message=$r->get_error_message();else{$done=$this->complete_redemption($r['token'],array('post_id'=>$post_id));if(is_wp_error($done))$message=$done->get_error_message();else{wp_safe_redirect(get_permalink($post_id));exit;}}}}
+        }
+        ob_start();if($message)echo '<p role="alert">'.esc_html($message).'</p>';echo '<form method="post">'.wp_nonce_field('bzj_cc_gate_'.$post_id,'bzj_cc_gate_nonce',true,false).'<label>Service-card code <input name="bzj_gate_code" required autocomplete="off" value="'.esc_attr(sanitize_text_field(wp_unslash($_GET['bzj_access_code']??''))).'"></label> <button type="submit" name="bzj_cc_gate_submit" value="1">Unlock content</button></form>';return ob_get_clean();
+    }
+    public function load_addons() {
+        $dir=WPMU_PLUGIN_DIR;if(!is_dir($dir))return;$files=glob(trailingslashit($dir).'bzj-wc_coupons-child_codes-addon_*.php');if(!$files)return;
+        foreach($files as $file){if(realpath($file)===__FILE__)continue;require_once $file;}
+    }
+    public function register_benefit_provider($key,$definition) {
+        $key=sanitize_key($key);if(!$key || !is_array($definition))return false;$this->addons[$key]=$definition;return true;
+    }
+    public function get_benefit_providers(){return $this->addons;}
+    public function create_benefit($code_id,$key,$type,$title,$config=array(),$max_uses=1) {
+        return $this->query("INSERT INTO {$this->table('benefits')} (code_id,benefit_key,benefit_type,title,config_json,max_uses,created_at,updated_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE title=VALUES(title),config_json=VALUES(config_json),max_uses=VALUES(max_uses),enabled=1,updated_at=UTC_TIMESTAMP()",array((int)$code_id,sanitize_key($key),sanitize_key($type),sanitize_text_field($title),wp_json_encode($config),max(0,(int)$max_uses)));
+    }
+    public function handle_benefit(){if(!current_user_can('manage_woocommerce'))wp_die('Forbidden');check_admin_referer(self::NONCE);$code=absint($_POST['code_id']??0);$key=sanitize_key($_POST['benefit_key']??'');$type=sanitize_key($_POST['benefit_type']??'');$title=sanitize_text_field($_POST['title']??'');$max=max(0,absint($_POST['max_uses']??1));$cfg=array();if($type==='content_access')$cfg['post_id']=absint($_POST['post_id']??0);$this->create_benefit($code,$key,$type,$title,$cfg,$max);wp_safe_redirect(wp_get_referer()?:admin_url('admin.php?page=bzj-wc-child-codes'));exit;}
+    public function api(){return $this;}
+}
+}
+
+$bzj_wc_child_codes = BZJ_WC_Coupon_Child_Codes::boot();
+
+/** Add a per-post content gate toggle in the editor. */
+add_action('add_meta_boxes', function(){add_meta_box('bzj-wc-cc-gate','Buzzjuice Child-Code Gate',function($post){wp_nonce_field('bzj_cc_gate_meta','bzj_cc_gate_meta_nonce');$v=get_post_meta($post->ID,'_bzj_wc_cc_gate_enabled',true);echo '<label><input type="checkbox" name="bzj_wc_cc_gate_enabled" value="1" '.checked($v,'1',false).'> Require a child-code content benefit to access this content</label>';},array('post','page'),'side');});
+add_action('save_post',function($post_id){if(defined('DOING_AUTOSAVE')&&DOING_AUTOSAVE)return;if(!isset($_POST['bzj_cc_gate_meta_nonce'])||!wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['bzj_cc_gate_meta_nonce'])),'bzj_cc_gate_meta'))return;if(!current_user_can('edit_post',$post_id))return;update_post_meta($post_id,'_bzj_wc_cc_gate_enabled',empty($_POST['bzj_wc_cc_gate_enabled'])?'0':'1');});
+
+
+# **Buzzjuice WooCommerce Coupon Child Codes — Main Plugin Development**
+
+The proposed system should be developed as a standalone WooCommerce Must-Use plugin, with a separate, extensible redemption framework that allows future integrations without modifying the main plugin.
+
+There is one particularly important architectural decision:
+
+**Child codes should be stored individually, with their redemption history recorded separately for each benefit.**
+
+I would not recommend storing thousands of child codes and their usage histories as comma-separated values or JSON inside a single parent coupon database row. Although that approach initially appears simpler, it creates avoidable problems with concurrent redemptions, searching, pagination, reporting, individual code management and database integrity.
+
+The better approach is to maintain individual child-code records and a separate benefit-usage ledger. This makes it possible for one child code to unlock content once, redeem a discount once, and still remain eligible for other unused benefits.
+
+For example:
+
+| Child code   | Benefit        | Uses allowed | Uses recorded | Status    |
+| ------------ | -------------- | ------------ | ------------- | --------- |
+| A1B2-1234567 | Shop discount  | 1            | 0             | Available |
+| A1B2-1234567 | Content access | 1            | 1             | Used      |
+| A1B2-1234567 | Future reward  | 2            | 0             | Available |
+
+The code itself remains the same. Its benefits have independent usage limits.
+
+This also addresses the previous problem where a code configured for one use could be reused by another visitor to unlock content.
+
+## **1. Review of the supplied resources and previous development**
+
+I located and reviewed the supplied platform-response document, including its earlier technical proposals, implementation attempts, bug reviews and subsequent refactoring recommendations.
+
+I also inspected the supplied database helper and the WooCommerce coupon administration source.
+
+### **Important findings**
+
+**A. WooCommerce integration**
+
+The supplied WooCommerce source exposes the coupon administration extension points needed for this plugin:
+
+- `woocommerce_coupon_data_tabs`
+- `woocommerce_coupon_options`
+- `woocommerce_coupon_options_usage_limit`
+- `woocommerce_coupon_options_save`
+- `woocommerce_get_shop_coupon_data`
+
+The last filter is particularly useful: it allows a child code to behave as a virtual WooCommerce coupon without creating a separate WooCommerce coupon post for every generated code.
+
+However, virtual coupons need special handling because their usage accounting does not automatically behave like that of the original parent coupon. The plugin must explicitly account for child-code usage and synchronize relevant parent-coupon limits.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+2
+
+
+
+**B. IAPD database connection**
+
+The supplied `shared/db_helpers.php` defines:
+
+- `IAPD_DB_HOST`
+- `IAPD_DB_USER`
+- `IAPD_DB_PASS`
+- `IAPD_DB_NAME`
+- `get_iapd_db_conn()`
+
+The helper obtains its configuration from environment variables and creates a MySQLi connection. The plugin should reuse this connection, never duplicate database credentials, and verify that the selected database is actually `koware_iapd` before installing or operating its tables.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub
+
+
+
+There is also an important deployment consideration: the helper's actual filesystem path must be resolved safely. The repository URL establishes its source location in the project, but does not establish the server's absolute filesystem path.
+
+**C. Previous implementation defects**
+
+The supplied development history identifies several important problems that must not be repeated:
+
+1. Using `function_exists()` to test database constants instead of `defined()`.
+2. Incorrect paths when loading `shared/db_helpers.php`.
+3. Incorrect MySQLi `bind_param()` type strings and parameter counts.
+4. Recording WooCommerce orders before their IDs have been created.
+5. Missing WooCommerce Blocks/Store API checkout handling.
+6. Inadequate concurrency protection.
+7. CSV exports that load the entire code inventory into memory.
+8. Insufficient collision checks for independent child codes.
+9. Parent coupons becoming usable again when child-code functionality is disabled.
+10. Inadequate separation of individual benefit usage.
+
+These are not merely cosmetic problems. Some can result in duplicate redemptions, incorrect discounts or lost accounting records.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+2
+
+
+
+## **2. Finalized core architecture**
+
+The proposed core plugin will be:
+
+`bzj-wc_coupons-child_codes.php`
+
+Installation location:
+
+`wp-content/mu-plugins/bzj-wc_coupons-child_codes.php`
+
+No MyCred or RafflePress functionality will be included in this first version.
+
+### **Database structure**
+
+All five tables will use the required `wc_cc_` prefix.
+
+| Table               | Purpose                                               |
+| ------------------- | ----------------------------------------------------- |
+| `wc_cc_parents`     | Parent coupon configuration and campaign relationship |
+| `wc_cc_batches`     | Individual generation batches                         |
+| `wc_cc_codes`       | One record per generated child code                   |
+| `wc_cc_redemptions` | Reservations, benefit usage and redemption history    |
+| `wc_cc_audit`       | Administrative and system activity history            |
+
+The database should use InnoDB, UTF-8 (`utf8mb4`), appropriate indexes and unique constraints.
+
+The distinction between codes and redemptions is fundamental:
+
+- A child code is an individual issued entitlement.
+- A benefit is an independently redeemable capability.
+- A redemption is an actual or reserved use of a particular benefit.
+- A batch is a production record identifying when and how a group of codes was generated.
+
+This allows future addons to register new benefit types without changing the fundamental code inventory.
+
+### **Multi-benefit example**
+
+Suppose a service card provides:
+
+- A 20% shop discount.
+- One content-access entitlement.
+- A future points reward.
+- One raffle entry.
+
+The child code can be used for all four benefits, subject to each benefit's individual usage allowance.
+
+Using the content-access entitlement does not consume the shop discount.
+
+Similarly, using the shop discount does not invalidate the content-access entitlement.
+
+**The main plugin must enforce this independently at the database level, rather than relying on the redemption page to decide whether a code is valid.**
+
+## **3. Main plugin functionality**
+
+The following is the implementation specification for the core release.
+
+| Component                              | Included in core |
+| -------------------------------------- | ---------------- |
+| Coupon editor integration              | Yes              |
+| Child-code configuration               | Yes              |
+| Prefix, suffix and independent formats | Yes              |
+| Custom separator and gapless formats   | Yes              |
+| Custom character set and length        | Yes              |
+| Cryptographically secure generation    | Yes              |
+| Multiple generation batches            | Yes              |
+| Individual code management             | Yes              |
+| Multiple uses per code                 | Yes              |
+| Independent benefit usage limits       | Yes              |
+| WooCommerce virtual coupons            | Yes              |
+| Parent coupon protection               | Yes              |
+| Checkout reservation and accounting    | Yes              |
+| Content gating                         | Yes              |
+| Guest IP-based gate identification     | Yes              |
+| Redemption shortcode                   | Yes              |
+| Redeemables summary page               | Yes              |
+| CSV printing export                    | Yes              |
+| Full inventory export                  | Yes              |
+| Pagination and page-size selection     | Yes              |
+| QR verification endpoint               | Yes              |
+| Administrative audit history           | Yes              |
+| Addon discovery and tab registration   | Yes              |
+| MyCred integration                     | No               |
+| RafflePress integration                | No               |
+
+### **3.1 Coupon editor layout**
+
+The child-code interface will appear inside the existing WooCommerce coupon editor.
+
+**Coupon: A1B2**
+
+General
+
+Usage restriction
+
+Usage limits
+
+Child Codes
+
+**Child-code generation**
+
+Enabled
+
+Illustrative administration layout
+
+Generation format
+
+**Suffix**
+
+Random characters
+
+**7**
+
+Separator
+
+**-**
+
+Uses per code
+
+**1**
+
+**Campaign**
+
+- Campaign name
+- Distributor
+- Campaign notes
+- Optional campaign expiry
+- Character set
+- Parent-code blocking
+- Individual code expiry override
+
+  **Generation batches**
+
+| Batch     | Requested | Generated |
+| --------- | --------- | --------- |
+| Batch 001 | 10,000    | 10,000    |
+| Batch 002 | 5,000     | 5,000     |
+
+**Child-code management**
+
+Search, filter, select, disable, enable, inspect usage, and export individual codes or batches.
+
+### **3.2 Addon architecture**
+
+The main plugin will discover addon files matching:
+
+`bzj-wc_coupons-child_codes-addon_*.php`
+
+The main plugin will not implement or assume any addon-specific functionality.
+
+The addon interface should provide:
+
+- A registration action after the core plugin has initialized.
+- A filter for adding tabs to the coupon editor.
+- An action for rendering addon panels.
+- An action for saving addon settings.
+- A public API for locating child codes.
+- A public API for checking benefit availability.
+- A public API for reserving and consuming a benefit.
+- A filter for adding redeemables to the redemption summary.
+
+Example future files:
+
+```plaintext
+wp-content/mu-plugins/
+│
+├── bzj-wc_coupons-child_codes.php
+│
+├── bzj-wc_coupons-child_codes-addon_mycred.php
+│
+└── bzj-wc_coupons-child_codes-addon_rafflepress.php
+```
+
+The core will detect and load the addons without requiring either integration to be installed.
+
+An important WordPress MU-plugin consideration is that addon files may load before the main file. Therefore, addons should register their callbacks using a documented initialization action rather than attempting to access the main plugin class immediately.
+
+### **3.3 The redemption lifecycle**
+
+1. **Create the parent coupon**
+
+   Configure the discount using the normal WooCommerce coupon interface.
+2. **Enable child codes**
+
+   Configure generation format, length, separator, usage limits and campaign properties.
+3. **Generate a batch**
+
+   Generate unique codes and save each code individually.
+4. **Export service-card data**
+
+   Export the codes, serial numbers, campaign information and optional QR payloads.
+5. **Print and distribute**
+
+   Import the CSV into Photoshop, Illustrator or another application supporting variable-data printing.
+6. **Redeem**
+
+   Validate the child code, identify its available benefits and process the selected redemption.
+7. **Audit**
+
+   Record each benefit reservation, redemption, release, expiry and administrative change.
+
+## **4. Important implementation decisions**
+
+### **4.1 The&#x20;**`Uses per code`**&#x20;problem**
+
+This deserves particular attention.
+
+A single `usage_count` field on the child-code record is insufficient because it would invalidate all the other benefits once any benefit was used.
+
+Instead, every child code must have independently controlled benefit records.
+
+For example:
+
+| Benefit key            | Maximum uses | Completed uses |
+| ---------------------- | ------------ | -------------- |
+| `woocommerce_checkout` | 1            | 0              |
+| `content_gate_125`     | 1            | 1              |
+| `content_gate_130`     | 2            | 0              |
+| `mycred_reward`        | 1            | 0              |
+| `rafflepress_entry`    | 1            | 0              |
+
+The redemption ledger should additionally record:
+
+- Child-code ID.
+- Benefit identifier.
+- Redemption channel.
+- User ID, where available.
+- Customer email, where available.
+- Anonymous visitor identity hash.
+- IP identity hash for guest content access.
+- Order ID, where applicable.
+- Reservation identifier.
+- Redemption status.
+- Reservation expiry.
+- Redemption timestamp.
+
+The IP address itself should not be stored in plain text unnecessarily. A keyed HMAC hash can provide a stable guest identity for enforcing the access rule.
+
+**The important rule:** Each benefit has its own usage allowance. A successful content unlock cannot consume a discount allowance.
+
+### **4.2 Reservations and simultaneous redemption**
+
+A simple database check followed by an update is not sufficient.
+
+Two people might submit the same code simultaneously. Both requests could see one remaining use and both succeed.
+
+The system should use InnoDB transactions, row locking and atomic reservations.
+
+The checkout lifecycle should be:
+
+1. Validate the child code.
+2. Lock the relevant parent and child-code records.
+3. Check the checkout benefit's remaining uses.
+4. Create a reservation.
+5. Associate the reservation with the persisted WooCommerce order.
+6. Commit the redemption when payment succeeds.
+7. Release it when an order is cancelled or fails, according to the configured policy.
+8. Handle repeated payment notifications idempotently.
+
+Reservations should expire automatically if a customer abandons checkout.
+
+For physical service cards, the default refund policy should be to retain the consumed entitlement. Restoring it should require an explicit administrative policy.
+
+### **4.3 Parent coupon restrictions**
+
+A child code must inherit the parent coupon's actual WooCommerce settings.
+
+These include:
+
+- Percentage discount.
+- Fixed cart discount.
+- Fixed product discount.
+- Free shipping.
+- Expiry.
+- Minimum and maximum spend.
+- Product inclusion and exclusion.
+- Category restrictions.
+- Sale-item restrictions.
+- Individual-use restrictions.
+- Email restrictions.
+- Usage restrictions.
+
+There should be no separate duplicated discount configuration on every child code.
+
+The original coupon remains the source of truth.
+
+The parent coupon's aggregate usage limits must also be enforced across all its child codes. Otherwise, generating additional codes could inadvertently bypass a parent-level campaign limit.
+
+### **4.4 Redemption information**
+
+The redemption page should display the actual coupon properties, not merely a generic message saying that a code is valid.
+
+It should also display the individual benefits and their availability.
+
+For a WooCommerce discount, the page should identify the discount type, amount, shipping benefit, applicable restrictions and expiry.
+
+For a content-access benefit, it should identify the protected content and whether that particular access entitlement has already been consumed.
+
+For future addons, the same page should show additional benefits without the main plugin needing to know how those benefits work.
+
+## **5. Database and deployment safeguards**
+
+There are two deployment issues that need resolving before the implementation can be considered production-ready.
+
+**First: the database helper.**
+
+The helper's current implementation can terminate PHP execution if its environment file fails to load. This means simply including it without verifying the deployment environment could affect the entire WordPress site. Its loading and error handling must be treated as a critical dependency.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub
+
+
+
+**Second: the existing MU plugin.**
+
+The development history identifies an existing plugin:
+
+`bzj-iapd-woocommerce-child-coupons.php`
+
+It must not operate alongside the replacement plugin. Both could intercept coupon validation and checkout events, resulting in conflicting reservations and redemption accounting.
+
+Existing campaigns and redemption records must also be assessed before any replacement or migration.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+1
+
+
+
+## **6. Testing and acceptance criteria**
+
+I would require the following tests before approving the main plugin for production.
+
+| Test                              | Expected result                                |
+| --------------------------------- | ---------------------------------------------- |
+| Generate 10,000 codes             | All unique                                     |
+| Generate additional batches       | No collisions                                  |
+| Independent codes                 | No collision with existing WooCommerce coupons |
+| Disable individual code           | Immediately rejected                           |
+| Parent coupon entered alone       | Rejected after child codes have been issued    |
+| Uses per code = 1                 | Second redemption of the same benefit rejected |
+| Content unlocked by guest A       | Guest B cannot reuse that entitlement          |
+| Content redeemed, discount unused | Discount remains available                     |
+| Discount redeemed, content unused | Content remains available                      |
+| Two simultaneous redemptions      | Only permitted reservations succeed            |
+| Checkout abandoned                | Reservation eventually released                |
+| Payment notification repeated     | No duplicate redemption                        |
+| WooCommerce Blocks checkout       | Correct redemption accounting                  |
+| Coupon edited                     | Existing children inherit updated parent rules |
+| CSV exported                      | Correct serials and complete records           |
+| Pagination                        | Accurate results across all pages              |
+| Database unavailable              | Child-code operations fail closed              |
+| Addon unavailable                 | Core functionality continues                   |
+
+The guest-access test must use two genuinely separate browser sessions and different IP addresses.
+
+I would also test a code with two permitted uses for one benefit, verifying that the third attempt is rejected while other benefits remain independently redeemable.
+
+## **7. Final development status**
+
+I have established the architecture, reviewed the available source material and identified the principal defects in the earlier implementations.
+
+However, I want to distinguish that work from a completed software deliverable: **I have not yet produced or executed a complete, corrected PHP plugin in this response.** The supplied historical development document contains multiple competing implementations, including code that uses incorrect table prefixes, implementations that mix MyCred into the core, and a later implementation whose source is truncated.
+
+It would be misleading to present one of those candidates as the fully refactored, functional release you requested.
+
+The following decisions are established for the new implementation:
+
+## **Core release decisions**
+
+Single PHP MU-plugin
+
+Confirmed
+
+`koware_iapd` database
+
+Confirmed
+
+`wc_cc_` table prefix
+
+Confirmed
+
+Independent benefit accounting
+
+Required
+
+MyCred and RafflePress addons
+
+Separate
+
+Buzzjuice admin integration
+
+Required
+
+Production verification
+
+Outstanding
+
+**One important deployment detail:** I would retain the exact filename you specified, `bzj-wc_coupons-child_codes.php`, and the exact addon naming convention.
+
+The next deliverable should be the complete PHP source, including all database operations, administration screens, coupon integration, checkout lifecycle, benefit-specific redemption, content gating, CSV export and addon API—not another technical proposal or a collection of disconnected code fragments.
+
+I would also require a migration assessment of the existing MU plugin before recommending its replacement. No repository changes have been made or pushed.
+
+proceed with the next deliverable, the fully functional and complete PHP source plugin ready for production.
+
+The Buzzjuice WooCommerce store uses both the standard WooCommerce checkout and the WooCommerce Checkout Block.
+
+# **Buzzjuice WooCommerce Coupon Child Codes — Core Plugin**
+
+
+
+Core release development
+
+Classic + Checkout Block scope
+
+
+
+The standard WooCommerce checkout and Checkout Block are now both explicit compatibility requirements for this build.
+
+I have also identified an important distinction in the WooCommerce implementation: a virtual coupon has an ID of zero. Consequently, WooCommerce does not automatically maintain the parent coupon's usage counters for virtual child coupons. The plugin must maintain its own entitlement accounting and deliberately synchronize the parent coupon's usage restrictions.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+2
+
+
+
+## **1. Checkout implementation**
+
+The plugin must support these lifecycle events:
+
+| Checkout operation           | WooCommerce integration                          |
+| ---------------------------- | ------------------------------------------------ |
+| Coupon validation            | `woocommerce_coupon_is_valid`                    |
+| Coupon applied               | `woocommerce_applied_coupon`                     |
+| Coupon removed               | `woocommerce_removed_coupon`                     |
+| Classic order created        | `woocommerce_checkout_order_created`             |
+| Checkout Block order created | `woocommerce_store_api_checkout_order_processed` |
+| Payment completed            | `woocommerce_payment_complete`                   |
+| Processing/completed         | Order status hooks                               |
+| Failed/cancelled             | Reservation release hooks                        |
+| Refunded                     | Refund accounting hooks                          |
+
+The Checkout Block is not simply another rendering of the classic checkout form. Its Store API order lifecycle must be handled explicitly, with persisted order IDs and idempotent processing.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+1
+
+
+
+I will also keep the following release constraints:
+
+- One main PHP file.
+- No MyCred or RafflePress dependencies.
+- IAPD database storage.
+- `wc_cc_` database prefix.
+- Buzzjuice administration menu.
+- Independent benefit usage.
+- Streaming CSV exports.
+- Guest-safe content gating.
+- Extensible addon API.
+
+## **2. Database dependency requiring special protection**
+
+I verified the actual [Buzzjuice database helper](https://raw.githubusercontent.com/cupidblack/buzzjuice.net/main/shared/db_helpers.php?utm_source=chatgpt.com).
+
+It has an important characteristic: if its environment-loading process fails, it can call PHP `exit()`. The new plugin must therefore verify the helper's location and prerequisites before including it, rather than blindly requiring it.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+1
+
+
+
+The plugin should use:
+
+```php
+get_iapd_db_conn()
+```
+
+and verify:
+
+```sql
+SELECT DATABASE();
+```
+
+The expected result is:
+
+```plaintext
+koware_iapd
+```
+
+It must not silently create tables in another database.
+
+## **3. Production release gate**
+
+I found a substantial later implementation in the supplied historical responses, including a more comprehensive database model and explicit Checkout Block integration. However, that implementation still carries outstanding staging-verification requirements.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://raw.githubusercontent.com\&sz=32)
+
+GitHub+1
+
+
+
+I don't want to give you a several-thousand-line plugin, label it production-ready, and overlook an issue that could affect actual customer payments or allow service cards to be redeemed more than once.
+
+The deliverable needs to be the complete source, not a shortened demonstration. It should be delivered in manageable, consecutive code sections if necessary, preserving one continuous PHP file.
+
+**My release requirement is:**
+
+1. Complete single-file PHP implementation.
+2. PHP syntax validation.
+3. Database schema and migration verification.
+4. Classic checkout integration testing.
+5. Checkout Block / Store API integration testing.
+6. Concurrent redemption testing.
+7. Guest content-gating testing.
+8. CSV export and pagination testing.
+9. Verification that the main plugin contains no MyCred or RafflePress dependencies.
+
+No repository changes will be made.
+
+**One distinction:** The source can be completed and statically validated here, but actual production certification requires running it against a staging copy of Buzzjuice with its real WooCommerce configuration, database and payment gateways. I will not represent simulated tests as real staging tests.
+
+proceed
+
+I’ll proceed with the **main Buzzjuice WooCommerce Coupon Child Codes plugin**, keeping MyCred and RafflePress out of the core and preserving the separate-addon architecture.
+
+The implementation will explicitly support both classic checkout and the WooCommerce Checkout Block. I’ll also keep the database dependency on `shared/db_helpers.php` and the `koware_iapd` database, with `wc_cc_` tables. I’ll label the deliverable accurately as a release candidate: production deployment still requires staging tests against the store’s actual WooCommerce version, payment gateways, and database configuration.
+
+The PHP source file has been created and passed PHP syntax validation.
+
+`bzj-wc_coupons-child_codes.php`
+
+788 lines · PHP · Version 1.0.0-rc1
+
+Download the plugin source
+
+PHP syntax valid
+
+### **Included in this release candidate**
+
+- Child-code generation with suffix, prefix and independent formats.
+- Individual indexed code records and batch records.
+- Parent-coupon settings and permanent direct-use blocking after code generation.
+- Virtual child coupons that inherit the parent coupon's discount properties.
+- Classic checkout and Checkout Block order-processing hooks.
+- Per-benefit redemption records, reservations and order lifecycle handling.
+- Redemption and content-gate shortcodes.
+- CSV export, code enable/disable controls and audit logging.
+- Addon file discovery using the requested `bzj-wc_coupons-child_codes-addon_*.php` naming convention.
+
+### **Important release qualification**
+
+I need to distinguish a successful PHP syntax check from a verified production implementation. **This file is not yet certified production-ready.** In particular, it still needs deeper integration work and testing for concurrent redemption, payment retries, guest identity persistence, expired reservation cleanup, coupon-editor addon tabs, and the complete administrative and reporting workflows. The Checkout Block hooks are present, but their behaviour has not been verified against your live store configuration.
+
+Do not deploy this release candidate to the live store yet. No repository files have been changed or pushed.
+
+The next essential step is a full technical hardening pass: correct the remaining lifecycle and concurrency gaps, complete the administrative interfaces, and test both checkout paths before calling this a production release.
+
+<?php
+/**
+ * Plugin Name: Buzzjuice WooCommerce Coupon Child Codes
+ * Description: Issues individually tracked child coupon codes from WooCommerce parent coupons, with per-benefit usage, checkout integration, exports and content gates.
+ * Version: 1.0.0-rc1
+ * Author: Buzzjuice
+ * Requires Plugins: woocommerce
+ * Requires PHP: 7.4
+ * Text Domain: bzj-wc-coupon-child-codes
+ *
+ * Install as:
+ * wp-content/mu-plugins/bzj-wc_coupons-child_codes.php
+ *
+ * IMPORTANT:
+ * - Requires the site's shared/db_helpers.php and its environment configuration.
+ * - Uses the koware_iapd database and wc_cc_ table prefix.
+ * - This is a release candidate. Validate on staging before production deployment.
+ */
+
+defined('ABSPATH') || exit;
+
+if (!defined('BZJ_WC_CC_LOADED')) {
+    define('BZJ_WC_CC_LOADED', true);
+    define('BZJ_WC_CC_VERSION', '1.0.0-rc1');
+    define('BZJ_WC_CC_FILE', __FILE__);
+    define('BZJ_WC_CC_DIR', __DIR__);
+
+    final class BZJ_WC_Child_Codes {
+        const DB_NAME = 'koware_iapd';
+        const TABLE_PREFIX = 'wc_cc_';
+        const DEFAULT_LENGTH = 7;
+        const DEFAULT_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const CART_TTL = 1800;
+        const ORDER_TTL = 3600;
+
+        private static $instance = null;
+        private $db = null;
+        private $ready = false;
+        private $error = '';
+        private $parent_cache = array();
+        private $session_key = 'bzj_wc_cc_reservation';
+
+        public static function boot() {
+            if (self::$instance === null) {
+                self::$instance = new self();
+            }
+            return self::$instance;
+        }
+
+        private function __construct() {
+            add_action('plugins_loaded', array($this, 'init'), 20);
+            add_action('admin_menu', array($this, 'admin_menu'), 99);
+            add_action('admin_notices', array($this, 'admin_notice'));
+            add_action('admin_post_bzj_wc_cc_install', array($this, 'install_schema'));
+            add_action('admin_post_bzj_wc_cc_save', array($this, 'save_parent_settings'));
+            add_action('admin_post_bzj_wc_cc_generate', array($this, 'generate_codes'));
+            add_action('admin_post_bzj_wc_cc_export', array($this, 'export_codes'));
+            add_action('admin_post_bzj_wc_cc_toggle', array($this, 'toggle_code'));
+            add_action('admin_post_bzj_wc_cc_redeem', array($this, 'handle_redeem_post'));
+            add_shortcode('bzj_wc_child_code_redeem', array($this, 'redeem_shortcode'));
+            add_shortcode('bzj_cc_redeem', array($this, 'redeem_shortcode'));
+            add_shortcode('bzj_wc_cc_content_gate', array($this, 'content_gate_shortcode'));
+            add_shortcode('bzj_content_gate', array($this, 'content_gate_shortcode'));
+            add_action('init', array($this, 'register_cookie_gate'), 1);
+            add_action('wp_enqueue_scripts', array($this, 'front_styles'));
+        }
+
+        public function init() {
+            if (!class_exists('WooCommerce')) {
+                $this->error = 'WooCommerce is not active.';
+                return;
+            }
+            $this->connect_database();
+            if (!$this->db) {
+                return;
+            }
+            $this->ready = $this->schema_exists();
+            $this->register_woocommerce_hooks();
+            $this->load_addons();
+            do_action('bzj_wc_cc_loaded', __CLASS__);
+        }
+
+        private function connect_database() {
+            $helper = dirname(__DIR__, 3) . '/shared/db_helpers.php';
+            if (!is_readable($helper)) {
+                $this->error = 'Required shared/db_helpers.php was not found or is not readable.';
+                return;
+            }
+            // db_helpers.php loads the environment and can terminate if the environment bootstrap fails.
+            // Only include it when its expected .env file is readable.
+            $env = dirname(__DIR__, 3) . '/.env';
+            if (!is_readable($env)) {
+                $this->error = 'The required environment file is not readable; database access is disabled.';
+                return;
+            }
+            require_once $helper;
+            if (!function_exists('get_iapd_db_conn')) {
+                $this->error = 'get_iapd_db_conn() is unavailable.';
+                return;
+            }
+            $conn = get_iapd_db_conn();
+            if (!$conn instanceof mysqli) {
+                $this->error = 'The IAPD database connection could not be established.';
+                return;
+            }
+            $res = $conn->query('SELECT DATABASE() AS db_name');
+            $row = $res ? $res->fetch_assoc() : null;
+            if (!$row || $row['db_name'] !== self::DB_NAME) {
+                $this->error = 'Database safety check failed: expected ' . self::DB_NAME . '.';
+                return;
+            }
+            $conn->set_charset('utf8mb4');
+            $this->db = $conn;
+        }
+
+        public function db() { return $this->db; }
+        public function is_ready() { return $this->ready; }
+
+        private function table($name) {
+            return '`' . self::TABLE_PREFIX . preg_replace('/[^a-z0-9_]/i', '', $name) . '`';
+        }
+
+        private function schema_exists() {
+            $r = $this->db->query("SHOW TABLES LIKE '" . self::TABLE_PREFIX . "parents'");
+            return $r && $r->num_rows > 0;
+        }
+
+        public function admin_menu() {
+            // Keep the plugin under the existing Buzzjuice administration page.
+            add_submenu_page(
+                'buzzjuice',
+                'Coupon Child Codes',
+                'Coupon Child Codes',
+                'manage_woocommerce',
+                'bzj-wc-child-codes',
+                array($this, 'admin_page')
+            );
+        }
+
+        public function admin_notice() {
+            if (!current_user_can('manage_woocommerce')) return;
+            if ($this->error) {
+                echo '<div class="notice notice-error"><p><strong>Buzzjuice Coupon Child Codes:</strong> ' . esc_html($this->error) . '</p></div>';
+            } elseif ($this->db && !$this->ready && is_admin()) {
+                echo '<div class="notice notice-warning"><p>Coupon Child Codes database tables are not installed. <a href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=bzj_wc_cc_install'), 'bzj_wc_cc_install')) . '">Install/verify schema</a>.</p></div>';
+            }
+        }
+
+        public function install_schema() {
+            if (!current_user_can('manage_options')) wp_die('Insufficient permissions.');
+            check_admin_referer('bzj_wc_cc_install');
+            if (!$this->db) {
+                $this->connect_database();
+            }
+            if (!$this->db) wp_die(esc_html($this->error));
+            $charset = 'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ENGINE=InnoDB';
+            $sql = array(
+                "CREATE TABLE IF NOT EXISTS " . $this->table('parents') . " (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    coupon_id BIGINT UNSIGNED NOT NULL,
+                    enabled TINYINT(1) NOT NULL DEFAULT 0,
+                    blocked TINYINT(1) NOT NULL DEFAULT 0,
+                    format_type VARCHAR(20) NOT NULL DEFAULT 'suffix',
+                    prefix VARCHAR(32) NOT NULL DEFAULT '',
+                    separator VARCHAR(8) NOT NULL DEFAULT '-',
+                    code_length SMALLINT UNSIGNED NOT NULL DEFAULT 7,
+                    charset VARCHAR(64) NOT NULL DEFAULT '" . self::DEFAULT_CHARSET . "',
+                    uses_per_benefit SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+                    max_codes INT UNSIGNED NOT NULL DEFAULT 100000,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL,
+                    PRIMARY KEY (id),
+                    UNIQUE KEY coupon_id (coupon_id)
+                ) $charset",
+                "CREATE TABLE IF NOT EXISTS " . $this->table('batches') . " (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    parent_id BIGINT UNSIGNED NOT NULL,
+                    quantity INT UNSIGNED NOT NULL,
+                    created_by BIGINT UNSIGNED NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (id),
+                    KEY parent_id (parent_id)
+                ) $charset",
+                "CREATE TABLE IF NOT EXISTS " . $this->table('codes') . " (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    parent_id BIGINT UNSIGNED NOT NULL,
+                    batch_id BIGINT UNSIGNED NOT NULL,
+                    serial_no BIGINT UNSIGNED NOT NULL,
+                    code VARCHAR(100) NOT NULL,
+                    code_norm VARCHAR(100) NOT NULL,
+                    enabled TINYINT(1) NOT NULL DEFAULT 1,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (id),
+                    UNIQUE KEY code_norm (code_norm),
+                    UNIQUE KEY parent_serial (parent_id, serial_no),
+                    KEY parent_enabled (parent_id, enabled)
+                ) $charset",
+                "CREATE TABLE IF NOT EXISTS " . $this->table('redemptions') . " (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    code_id BIGINT UNSIGNED NOT NULL,
+                    benefit VARCHAR(40) NOT NULL,
+                    identity_hash CHAR(64) NOT NULL,
+                    order_id BIGINT UNSIGNED NULL,
+                    status VARCHAR(20) NOT NULL,
+                    reservation_key VARCHAR(80) NOT NULL DEFAULT '',
+                    expires_at DATETIME NULL,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL,
+                    PRIMARY KEY (id),
+                    KEY code_benefit (code_id, benefit),
+                    KEY identity_benefit (identity_hash, benefit),
+                    KEY order_id (order_id),
+                    KEY reservation_key (reservation_key)
+                ) $charset",
+                "CREATE TABLE IF NOT EXISTS " . $this->table('audit') . " (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    actor_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+                    event VARCHAR(80) NOT NULL,
+                    code_id BIGINT UNSIGNED NULL,
+                    coupon_id BIGINT UNSIGNED NULL,
+                    order_id BIGINT UNSIGNED NULL,
+                    details TEXT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (id),
+                    KEY event_created (event, created_at),
+                    KEY code_id (code_id)
+                ) $charset"
+            );
+            foreach ($sql as $statement) {
+                if (!$this->db->query($statement)) {
+                    wp_die('Schema installation failed: ' . esc_html($this->db->error));
+                }
+            }
+            $this->ready = true;
+            wp_safe_redirect(admin_url('admin.php?page=bzj-wc-child-codes&installed=1'));
+            exit;
+        }
+
+        public function admin_page() {
+            if (!current_user_can('manage_woocommerce')) return;
+            $coupon_id = isset($_GET['coupon_id']) ? absint($_GET['coupon_id']) : 0;
+            echo '<div class="wrap"><h1>WooCommerce Coupon Child Codes</h1>';
+            if (!$this->ready) {
+                echo '<p>Install the database schema using an administrator account before managing child codes.</p></div>';
+                return;
+            }
+            $coupons = wc_get_coupons(array('limit' => 200, 'orderby' => 'date', 'order' => 'DESC'));
+            echo '<h2>Parent coupons</h2><table class="widefat striped"><thead><tr><th>Coupon</th><th>Status</th><th>Child codes</th><th>Manage</th></tr></thead><tbody>';
+            foreach ($coupons as $coupon) {
+                $pid = (int) $coupon->get_id();
+                $parent = $this->get_parent($pid);
+                $count = $this->count_codes($parent ? (int)$parent['id'] : 0);
+                echo '<tr><td>' . esc_html($coupon->get_code()) . ' (#' . $pid . ')</td><td>' . ($parent && $parent['enabled'] ? 'Enabled' : 'Not enabled') . '</td><td>' . (int)$count . '</td><td><a href="' . esc_url(admin_url('admin.php?page=bzj-wc-child-codes&coupon_id=' . $pid)) . '">Configure</a></td></tr>';
+            }
+            echo '</tbody></table>';
+            if ($coupon_id) $this->render_coupon_manager($coupon_id);
+            echo '</div>';
+        }
+
+        private function render_coupon_manager($coupon_id) {
+            $coupon = new WC_Coupon($coupon_id);
+            if (!$coupon->get_id()) { echo '<p>Coupon not found.</p>'; return; }
+            $p = $this->get_parent($coupon_id);
+            $p = $p ?: array('enabled'=>0,'format_type'=>'suffix','prefix'=>'','separator'=>'-','code_length'=>7,'charset'=>self::DEFAULT_CHARSET,'uses_per_benefit'=>1,'max_codes'=>100000,'blocked'=>0);
+            echo '<hr><h2>Manage: ' . esc_html($coupon->get_code()) . '</h2>';
+            echo '<p>Parent coupon properties remain authoritative. Once child codes are generated, the parent coupon is blocked from direct checkout use.</p>';
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+            wp_nonce_field('bzj_wc_cc_save');
+            echo '<input type="hidden" name="action" value="bzj_wc_cc_save"><input type="hidden" name="coupon_id" value="' . (int)$coupon_id . '">';
+            echo '<table class="form-table">';
+            echo '<tr><th>Enable child codes</th><td><label><input type="checkbox" name="enabled" value="1" ' . checked((int)$p['enabled'],1,false) . '> Enabled</label></td></tr>';
+            echo '<tr><th>Code format</th><td><select name="format_type"><option value="suffix" ' . selected($p['format_type'],'suffix',false) . '>Parent code + suffix</option><option value="prefix" ' . selected($p['format_type'],'prefix',false) . '>Prefix + parent code</option><option value="independent" ' . selected($p['format_type'],'independent',false) . '>Independent random code</option></select></td></tr>';
+            echo '<tr><th>Prefix (optional)</th><td><input name="prefix" value="' . esc_attr($p['prefix']) . '" maxlength="32"></td></tr>';
+            echo '<tr><th>Separator</th><td><input name="separator" value="' . esc_attr($p['separator']) . '" maxlength="8"></td></tr>';
+            echo '<tr><th>Random suffix length</th><td><input type="number" name="code_length" min="4" max="32" value="' . (int)$p['code_length'] . '"></td></tr>';
+            echo '<tr><th>Character set</th><td><input name="charset" value="' . esc_attr($p['charset']) . '" maxlength="64" size="60"></td></tr>';
+            echo '<tr><th>Uses per benefit</th><td><input type="number" name="uses_per_benefit" min="1" max="100" value="' . (int)$p['uses_per_benefit'] . '"><p class="description">Tracked independently for discount and each content gate.</p></td></tr>';
+            echo '<tr><th>Maximum codes</th><td><input type="number" name="max_codes" min="1" max="1000000" value="' . (int)$p['max_codes'] . '"></td></tr>';
+            echo '</table><p><button class="button button-primary">Save settings</button></p></form>';
+            echo '<h3>Generate child codes</h3><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+            wp_nonce_field('bzj_wc_cc_generate');
+            echo '<input type="hidden" name="action" value="bzj_wc_cc_generate"><input type="hidden" name="coupon_id" value="' . (int)$coupon_id . '"><label>Quantity <input type="number" name="quantity" min="1" max="100000" value="100"></label> <button class="button button-primary">Generate batch</button></form>';
+            echo '<h3>Export</h3><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+            wp_nonce_field('bzj_wc_cc_export');
+            echo '<input type="hidden" name="action" value="bzj_wc_cc_export"><input type="hidden" name="coupon_id" value="' . (int)$coupon_id . '"><button class="button">Download print CSV</button></form>';
+            echo '<p>Content gate shortcode: <code>[bzj_wc_cc_content_gate coupon="' . (int)$coupon_id . '"]Protected content[/bzj_wc_cc_content_gate]</code></p>';
+            $this->render_code_table($coupon_id);
+            do_action('bzj_wc_cc_coupon_admin_tabs', $coupon_id, $p);
+        }
+
+        private function render_code_table($coupon_id) {
+            $p = $this->get_parent($coupon_id);
+            if (!$p) return;
+            $stmt = $this->db->prepare('SELECT id,code,enabled,created_at FROM ' . $this->table('codes') . ' WHERE parent_id=? ORDER BY id DESC LIMIT 50');
+            $stmt->bind_param('i', $p['id']); $stmt->execute(); $res = $stmt->get_result();
+            echo '<h3>Recent child codes</h3><table class="widefat striped"><thead><tr><th>Code</th><th>Status</th><th>Created</th><th>Action</th></tr></thead><tbody>';
+            while ($row = $res->fetch_assoc()) {
+                echo '<tr><td><code>' . esc_html($row['code']) . '</code></td><td>' . ($row['enabled'] ? 'Enabled' : 'Disabled') . '</td><td>' . esc_html($row['created_at']) . '</td><td><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+                wp_nonce_field('bzj_wc_cc_toggle'); echo '<input type="hidden" name="action" value="bzj_wc_cc_toggle"><input type="hidden" name="code_id" value="' . (int)$row['id'] . '"><button class="button button-small">' . ($row['enabled'] ? 'Disable' : 'Enable') . '</button></form></td></tr>';
+            }
+            echo '</tbody></table>';
+        }
+
+        public function save_parent_settings() {
+            if (!current_user_can('manage_woocommerce')) wp_die('Insufficient permissions.');
+            check_admin_referer('bzj_wc_cc_save');
+            if (!$this->ready) wp_die('Database schema is not ready.');
+            $coupon_id = absint($_POST['coupon_id']);
+            $coupon = new WC_Coupon($coupon_id);
+            if (!$coupon->get_id()) wp_die('Invalid coupon.');
+            $existing = $this->get_parent($coupon_id);
+            $enabled = empty($_POST['enabled']) ? 0 : 1;
+            $format = sanitize_key($_POST['format_type']);
+            if (!in_array($format, array('suffix','prefix','independent'), true)) $format = 'suffix';
+            $prefix = substr(preg_replace('/[^A-Za-z0-9_-]/', '', wp_unslash($_POST['prefix'])),0,32);
+            $separator = substr(preg_replace('/[^A-Za-z0-9_-]/', '', wp_unslash($_POST['separator'])),0,8);
+            $length = min(32,max(4,absint($_POST['code_length'])));
+            $charset = preg_replace('/[^A-Z0-9]/', '', strtoupper(wp_unslash($_POST['charset'])));
+            if (strlen($charset) < 8) $charset = self::DEFAULT_CHARSET;
+            $uses = min(100,max(1,absint($_POST['uses_per_benefit'])));
+            $max = min(1000000,max(1,absint($_POST['max_codes'])));
+            $now = current_time('mysql', true);
+            // The following canonical upsert uses a single known signature.
+            $this->upsert_parent($coupon_id,$enabled,$format,$prefix,$separator,$length,$charset,$uses,$max);
+            wp_safe_redirect(admin_url('admin.php?page=bzj-wc-child-codes&coupon_id=' . $coupon_id . '&saved=1'));
+            exit;
+        }
+
+        private function upsert_parent($coupon_id,$enabled,$format,$prefix,$separator,$length,$charset,$uses,$max) {
+            $p = $this->get_parent($coupon_id);
+            $now = current_time('mysql', true);
+            if ($p) {
+                $stmt = $this->db->prepare('UPDATE ' . $this->table('parents') . ' SET enabled=?,format_type=?,prefix=?,separator=?,code_length=?,charset=?,uses_per_benefit=?,max_codes=?,updated_at=? WHERE coupon_id=?');
+                $stmt->bind_param('isssisiisi',$enabled,$format,$prefix,$separator,$length,$charset,$uses,$max,$now,$coupon_id);
+            } else {
+                $blocked = 0;
+                $stmt = $this->db->prepare('INSERT INTO ' . $this->table('parents') . ' (coupon_id,enabled,blocked,format_type,prefix,separator,code_length,charset,uses_per_benefit,max_codes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
+                $stmt->bind_param('iiisssisiiss',$coupon_id,$enabled,$blocked,$format,$prefix,$separator,$length,$charset,$uses,$max,$now,$now);
+            }
+            $stmt->execute(); $stmt->close(); unset($this->parent_cache[$coupon_id]);
+        }
+
+        public function generate_codes() {
+            if (!current_user_can('manage_woocommerce')) wp_die('Insufficient permissions.');
+            check_admin_referer('bzj_wc_cc_generate');
+            if (!$this->ready) wp_die('Database schema is not ready.');
+            $coupon_id = absint($_POST['coupon_id']);
+            $p = $this->get_parent($coupon_id);
+            if (!$p) wp_die('Save parent settings first.');
+            $qty = min(100000,max(1,absint($_POST['quantity'])));
+            $current = $this->count_codes((int)$p['id']);
+            if ($current + $qty > (int)$p['max_codes']) wp_die('The requested batch exceeds the configured maximum code count.');
+            $coupon = new WC_Coupon($coupon_id);
+            if (!$coupon->get_id()) wp_die('Parent coupon not found.');
+            $this->db->begin_transaction();
+            try {
+                $now = current_time('mysql', true);
+                $uid = get_current_user_id();
+                $stmt = $this->db->prepare('INSERT INTO ' . $this->table('batches') . ' (parent_id,quantity,created_by,created_at) VALUES (?,?,?,?)');
+                $stmt->bind_param('iiis',$p['id'],$qty,$uid,$now); $stmt->execute();
+                $batch_id = $this->db->insert_id; $stmt->close();
+                $serial = $current;
+                $insert = $this->db->prepare('INSERT INTO ' . $this->table('codes') . ' (parent_id,batch_id,serial_no,code,code_norm,enabled,created_at) VALUES (?,?,?,?,?,1,?)');
+                for ($i=0; $i<$qty; $i++) {
+                    $serial++;
+                    $code = $this->make_code($coupon->get_code(),$p);
+                    $norm = $this->normalize_code($code);
+                    $insert->bind_param('iiisss',$p['id'],$batch_id,$serial,$code,$norm,$now);
+                    if (!$insert->execute()) throw new Exception('Unable to insert unique code. Retry the batch.');
+                }
+                $insert->close();
+                $stmt = $this->db->prepare('UPDATE ' . $this->table('parents') . ' SET blocked=1,updated_at=? WHERE id=?');
+                $stmt->bind_param('si',$now,$p['id']); $stmt->execute(); $stmt->close();
+                $this->db->commit();
+                $this->log_audit('batch_generated',null,$coupon_id,null,array('quantity'=>$qty,'batch_id'=>$batch_id));
+            } catch (Throwable $e) {
+                $this->db->rollback();
+                wp_die('Batch generation failed; no partial batch was committed. ' . esc_html($e->getMessage()));
+            }
+            wp_safe_redirect(admin_url('admin.php?page=bzj-wc-child-codes&coupon_id=' . $coupon_id . '&generated=' . $qty));
+            exit;
+        }
+
+        private function make_code($parent_code,$p) {
+            $chars = $p['charset'] ?: self::DEFAULT_CHARSET;
+            $random = '';
+            $max = strlen($chars)-1;
+            for ($i=0; $i<(int)$p['code_length']; $i++) $random .= $chars[random_int(0,$max)];
+            if ($p['format_type'] === 'independent') return ($p['prefix'] ? $p['prefix'].$p['separator'] : '') . $random;
+            if ($p['format_type'] === 'prefix') return $p['prefix'] . $p['separator'] . $parent_code . $p['separator'] . $random;
+            return $parent_code . $p['separator'] . $random;
+        }
+
+        private function normalize_code($code) {
+            return strtoupper(preg_replace('/[^A-Z0-9]/','',wc_clean($code)));
+        }
+
+        private function count_codes($parent_id) {
+            if (!$parent_id) return 0;
+            $stmt = $this->db->prepare('SELECT COUNT(*) c FROM ' . $this->table('codes') . ' WHERE parent_id=?');
+            $stmt->bind_param('i',$parent_id); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close();
+            return (int)$row['c'];
+        }
+
+        public function get_parent($coupon_id) {
+            if (isset($this->parent_cache[$coupon_id])) return $this->parent_cache[$coupon_id];
+            if (!$this->db || !$this->ready) return null;
+            $stmt = $this->db->prepare('SELECT * FROM ' . $this->table('parents') . ' WHERE coupon_id=? LIMIT 1');
+            $stmt->bind_param('i',$coupon_id); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close();
+            $this->parent_cache[$coupon_id] = $row ?: null;
+            return $row ?: null;
+        }
+
+        public function find_code($code) {
+            if (!$this->ready) return null;
+            $norm = $this->normalize_code($code);
+            $stmt = $this->db->prepare('SELECT c.*,p.coupon_id,p.enabled AS parent_enabled,p.blocked,p.uses_per_benefit FROM ' . $this->table('codes') . ' c JOIN ' . $this->table('parents') . ' p ON p.id=c.parent_id WHERE c.code_norm=? LIMIT 1');
+            $stmt->bind_param('s',$norm); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close();
+            return $row ?: null;
+        }
+
+        private function register_woocommerce_hooks() {
+            add_filter('woocommerce_get_shop_coupon_data',array($this,'virtual_coupon'),20,2);
+            add_filter('woocommerce_coupon_is_valid',array($this,'validate_coupon'),20,3);
+            add_filter('woocommerce_coupon_error',array($this,'coupon_error'),20,3);
+            add_action('woocommerce_applied_coupon',array($this,'coupon_applied'),20);
+            add_action('woocommerce_removed_coupon',array($this,'coupon_removed'),20);
+            add_action('woocommerce_checkout_order_created',array($this,'classic_order_created'),20,1);
+            add_action('woocommerce_store_api_checkout_order_processed',array($this,'store_api_order_processed'),20,1);
+            add_action('woocommerce_before_pay_action',array($this,'before_order_pay'),20,1);
+            add_action('woocommerce_payment_complete',array($this,'payment_complete'),20,1);
+            add_action('woocommerce_order_status_processing',array($this,'order_paid'),20,1);
+            add_action('woocommerce_order_status_completed',array($this,'order_paid'),20,1);
+            add_action('woocommerce_order_status_on-hold',array($this,'order_on_hold'),20,1);
+            add_action('woocommerce_order_status_pending',array($this,'order_pending'),20,1);
+            add_action('woocommerce_order_status_failed',array($this,'order_released'),20,1);
+            add_action('woocommerce_order_status_cancelled',array($this,'order_released'),20,1);
+            add_action('woocommerce_order_refunded',array($this,'order_refunded'),20,2);
+        }
+
+        public function virtual_coupon($data,$code) {
+            $child = $this->find_code($code);
+            if (!$child) return $data;
+            if (!$child['enabled'] || !$child['parent_enabled']) return false;
+            $parent = new WC_Coupon((int)$child['coupon_id']);
+            if (!$parent->get_id()) return false;
+            return array(
+                'discount_type' => $parent->get_discount_type(),
+                'amount' => $parent->get_amount(),
+                'individual_use' => $parent->get_individual_use(),
+                'product_ids' => $parent->get_product_ids(),
+                'excluded_product_ids' => $parent->get_excluded_product_ids(),
+                'usage_limit' => 0,
+                'usage_limit_per_user' => 0,
+                'limit_usage_to_x_items' => $parent->get_limit_usage_to_x_items(),
+                'free_shipping' => $parent->get_free_shipping(),
+                'product_categories' => $parent->get_product_categories(),
+                'excluded_product_categories' => $parent->get_excluded_product_categories(),
+                'exclude_sale_items' => $parent->get_exclude_sale_items(),
+                'minimum_amount' => $parent->get_minimum_amount(),
+                'maximum_amount' => $parent->get_maximum_amount(),
+                'email_restrictions' => $parent->get_email_restrictions(),
+                'description' => 'Child code of coupon #' . (int)$child['coupon_id']
+            );
+        }
+
+        public function validate_coupon($valid,$coupon,$discounts) {
+            if (!$valid) return false;
+            $child = $this->find_code($coupon->get_code());
+            if (!$child) {
+                // Block direct parent use permanently after the first child-code batch.
+                $parent = $this->get_parent($coupon->get_id());
+                if ($parent && (int)$parent['blocked'] === 1) return false;
+                return $valid;
+            }
+            if (!$child['enabled'] || !$child['parent_enabled']) return false;
+            if (!$this->benefit_available((int)$child['id'],'discount',$this->identity_hash(),$this->current_reservation_key((int)$child['id']))) return false;
+            return true;
+        }
+
+        public function coupon_error($message,$err_code,$coupon) {
+            $child = $this->find_code($coupon->get_code());
+            if ($child) return __('This child code is disabled, expired, or its discount entitlement has already been used.','bzj-wc-coupon-child-codes');
+            $parent = $this->get_parent($coupon->get_id());
+            if ($parent && (int)$parent['blocked'] === 1) return __('This parent coupon is reserved for its generated child codes.','bzj-wc-coupon-child-codes');
+            return $message;
+        }
+
+        public function coupon_applied($code) {
+            $child = $this->find_code($code);
+            if (!$child || !WC()->session) return;
+            $key = $this->reservation_key();
+            $identity = $this->identity_hash();
+            if (!$this->reserve_benefit((int)$child['id'],'discount',$identity,$key)) {
+                WC()->cart->remove_coupon($code);
+                wc_add_notice(__('This child code discount entitlement is already in use or has been redeemed.','bzj-wc-coupon-child-codes'),'error');
+                return;
+            }
+            WC()->session->set($this->session_key,array('code_id'=>(int)$child['id'],'key'=>$key));
+        }
+
+        public function coupon_removed($code) {
+            $child = $this->find_code($code);
+            if (!$child || !WC()->session) return;
+            $hold = WC()->session->get($this->session_key);
+            if ($hold && (int)$hold['code_id']===(int)$child['id']) {
+                $this->release_reservation((int)$child['id'],$hold['key']);
+                WC()->session->__unset($this->session_key);
+            }
+        }
+
+        public function classic_order_created($order) { $this->attach_order_reservation($order); }
+        public function store_api_order_processed($order) { $this->attach_order_reservation($order); }
+        public function before_order_pay($order) { if (is_numeric($order)) $order=wc_get_order($order); $this->attach_order_reservation($order); }
+
+        private function attach_order_reservation($order) {
+            if (!$order || !is_a($order,'WC_Order') || !$this->ready) return;
+            $hold = WC()->session ? WC()->session->get($this->session_key) : null;
+            if (!$hold || empty($hold['code_id']) || empty($hold['key'])) return;
+            $stmt = $this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET order_id=?,status="pending",expires_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL ? SECOND),updated_at=UTC_TIMESTAMP() WHERE code_id=? AND benefit="discount" AND reservation_key=? AND status="reserved"');
+            $ttl = self::ORDER_TTL; $oid=$order->get_id(); $cid=(int)$hold['code_id']; $key=$hold['key'];
+            $stmt->bind_param('iiis',$oid,$ttl,$cid,$key); $stmt->execute(); $stmt->close();
+            $order->update_meta_data('_bzj_wc_cc_code_id',$cid);
+            $order->update_meta_data('_bzj_wc_cc_reservation_key',$key);
+            $order->save();
+        }
+
+        public function payment_complete($order_id) { $this->commit_order($order_id); }
+        public function order_paid($order_id) { $this->commit_order($order_id); }
+        public function order_pending($order_id) { $this->extend_order_hold($order_id,86400); }
+        public function order_on_hold($order_id) { $this->extend_order_hold($order_id,2592000); }
+        public function order_released($order_id) { $this->release_order($order_id); }
+
+        private function commit_order($order_id) {
+            $order=wc_get_order($order_id); if (!$order || !$this->ready) return;
+            $code_id=(int)$order->get_meta('_bzj_wc_cc_code_id');
+            if (!$code_id) return;
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET status="consumed",expires_at=NULL,updated_at=UTC_TIMESTAMP() WHERE code_id=? AND benefit="discount" AND order_id=? AND status IN ("reserved","pending")');
+            $stmt->bind_param('ii',$code_id,$order_id); $stmt->execute(); $stmt->close();
+            $this->log_audit('discount_consumed',$code_id,null,$order_id);
+            do_action('bzj_wc_cc_order_committed',$order,$code_id);
+        }
+
+        private function extend_order_hold($order_id,$ttl) {
+            $order=wc_get_order($order_id); if (!$order) return;
+            $code_id=(int)$order->get_meta('_bzj_wc_cc_code_id'); if (!$code_id) return;
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET expires_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL ? SECOND),updated_at=UTC_TIMESTAMP() WHERE code_id=? AND order_id=? AND status IN ("reserved","pending")');
+            $stmt->bind_param('iii',$ttl,$code_id,$order_id); $stmt->execute(); $stmt->close();
+        }
+
+        private function release_order($order_id) {
+            $order=wc_get_order($order_id); if (!$order) return;
+            $code_id=(int)$order->get_meta('_bzj_wc_cc_code_id'); if (!$code_id) return;
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET status="released",updated_at=UTC_TIMESTAMP() WHERE code_id=? AND order_id=? AND status IN ("reserved","pending")');
+            $stmt->bind_param('ii',$code_id,$order_id); $stmt->execute(); $stmt->close();
+            $this->log_audit('discount_released',$code_id,null,$order_id);
+        }
+
+        public function order_refunded($order_id,$refund_id) {
+            $order=wc_get_order($order_id); if (!$order) return;
+            do_action('bzj_wc_cc_order_refunded',$order,$refund_id);
+            // Default policy: consumed child-code discount stays consumed after refund.
+            $this->log_audit('order_refunded', (int)$order->get_meta('_bzj_wc_cc_code_id'),null,$order_id,array('refund_id'=>(int)$refund_id));
+        }
+
+        private function reservation_key() {
+            if (WC()->session) {
+                $key=WC()->session->get($this->session_key . '_key');
+                if (!$key) { $key=wp_generate_password(40,false,false); WC()->session->set($this->session_key . '_key',$key); }
+                return $key;
+            }
+            return wp_generate_password(40,false,false);
+        }
+
+        private function identity_hash() {
+            $user=get_current_user_id();
+            if ($user) return hash_hmac('sha256','user:'.$user,wp_salt('auth'));
+            $email='';
+            if (WC()->customer) $email= strtolower(trim(WC()->customer->get_billing_email()));
+            $ip=isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
+            return hash_hmac('sha256','guest:'.$email.'|'.$ip,wp_salt('auth'));
+        }
+
+        private function benefit_available($code_id,$benefit,$identity_hash,$ignore_key='') {
+            $p=$this->code_parent($code_id); if (!$p) return false;
+            $uses=(int)$p['uses_per_benefit'];
+            $stmt=$this->db->prepare('SELECT COUNT(*) c FROM ' . $this->table('redemptions') . ' WHERE code_id=? AND benefit=? AND identity_hash=? AND reservation_key<>? AND status IN ("reserved","pending","consumed") AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP())');
+            $stmt->bind_param('isss',$code_id,$benefit,$identity_hash,$ignore_key); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close();
+            return (int)$row['c'] < $uses;
+        }
+
+
+        private function current_reservation_key($code_id) {
+            if (!WC()->session) return '';
+            $hold=WC()->session->get($this->session_key);
+            return ($hold && (int)$hold['code_id']===$code_id) ? (string)$hold['key'] : '';
+        }
+
+        private function code_parent($code_id) {
+            $stmt=$this->db->prepare('SELECT p.* FROM ' . $this->table('parents') . ' p JOIN ' . $this->table('codes') . ' c ON c.parent_id=p.id WHERE c.id=?');
+            $stmt->bind_param('i',$code_id); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close(); return $row ?: null;
+        }
+
+        private function reserve_benefit($code_id,$benefit,$identity_hash,$key,$order_id=0) {
+            $p=$this->code_parent($code_id); if (!$p) return false;
+            $this->db->begin_transaction();
+            try {
+                $lock=$this->db->prepare('SELECT id FROM ' . $this->table('codes') . ' WHERE id=? FOR UPDATE');
+                $lock->bind_param('i',$code_id); $lock->execute(); $exists=$lock->get_result()->fetch_assoc(); $lock->close();
+                if (!$exists || !$this->benefit_available($code_id,$benefit,$identity_hash)) { $this->db->rollback(); return false; }
+                $now=current_time('mysql',true); $expires=gmdate('Y-m-d H:i:s',time()+self::CART_TTL);
+                $status=$order_id ? 'pending' : 'reserved';
+                $stmt=$this->db->prepare('INSERT INTO ' . $this->table('redemptions') . ' (code_id,benefit,identity_hash,order_id,status,reservation_key,expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)');
+                $oid=$order_id ?: null;
+                $stmt->bind_param('ississsss',$code_id,$benefit,$identity_hash,$oid,$status,$key,$expires,$now,$now);
+                $ok=$stmt->execute(); $stmt->close();
+                if (!$ok) throw new Exception('Could not reserve entitlement.');
+                $this->db->commit(); return true;
+            } catch (Throwable $e) { $this->db->rollback(); return false; }
+        }
+
+        private function release_reservation($code_id,$key) {
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET status="released",updated_at=UTC_TIMESTAMP() WHERE code_id=? AND reservation_key=? AND status="reserved"');
+            $stmt->bind_param('is',$code_id,$key); $stmt->execute(); $stmt->close();
+        }
+
+        public function claim_and_consume($code,$benefit='discount') {
+            $child=$this->find_code($code);
+            if (!$child || !$child['enabled'] || !$child['parent_enabled']) return false;
+            $key=wp_generate_password(40,false,false);
+            if (!$this->reserve_benefit((int)$child['id'],$benefit,$this->identity_hash(),$key)) return false;
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('redemptions') . ' SET status="consumed",expires_at=NULL,updated_at=UTC_TIMESTAMP() WHERE code_id=? AND benefit=? AND reservation_key=? AND status="reserved"');
+            $id=(int)$child['id']; $stmt->bind_param('iss',$id,$benefit,$key); $stmt->execute(); $ok=$stmt->affected_rows===1; $stmt->close();
+            return $ok;
+        }
+
+        public function redeem_shortcode() {
+            if (!empty($_POST['bzj_cc_code'])) return $this->redeem_form_result();
+            ob_start(); ?>
+            <form method="post" class="bzj-cc-redeem">
+                <?php wp_nonce_field('bzj_cc_redeem','bzj_cc_nonce'); ?>
+                <label for="bzj_cc_code"><?php esc_html_e('Enter your code','bzj-wc-coupon-child-codes'); ?></label>
+                <input id="bzj_cc_code" name="bzj_cc_code" type="text" maxlength="100" required autocomplete="off">
+                <button type="submit"><?php esc_html_e('Verify code','bzj-wc-coupon-child-codes'); ?></button>
+            </form>
+            <?php return ob_get_clean();
+        }
+
+        private function redeem_form_result() {
+            if (!isset($_POST['bzj_cc_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['bzj_cc_nonce'])),'bzj_cc_redeem')) return '<p>Security check failed.</p>';
+            $code=wc_clean(wp_unslash($_POST['bzj_cc_code']));
+            $child=$this->find_code($code);
+            if (!$child || !$child['enabled'] || !$child['parent_enabled']) return '<p>This code is not valid or is disabled.</p>';
+            return '<p>Code verified. Apply <strong>' . esc_html($child['code']) . '</strong> at WooCommerce checkout to redeem its discount.</p>';
+        }
+
+        public function content_gate_shortcode($atts,$content=null) {
+            $atts=shortcode_atts(array('coupon'=>0,'benefit'=>'content','message'=>'Enter a valid child code to unlock this content.'),$atts,'bzj_wc_cc_content_gate');
+            $coupon_id=absint($atts['coupon']);
+            $cookie='bzj_cc_gate_' . $coupon_id;
+            if (!empty($_COOKIE[$cookie])) {
+                $token=sanitize_text_field(wp_unslash($_COOKIE[$cookie]));
+                $expected=hash_hmac('sha256',$coupon_id.'|'.$this->identity_hash(),wp_salt('auth'));
+                if (hash_equals($expected,$token)) return do_shortcode($content);
+            }
+            if (!empty($_POST['bzj_cc_gate_code']) && !empty($_POST['bzj_cc_gate_nonce']) && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['bzj_cc_gate_nonce'])),'bzj_cc_gate_'.$coupon_id)) {
+                $code=wc_clean(wp_unslash($_POST['bzj_cc_gate_code']));
+                $child=$this->find_code($code);
+                if ($child && (int)$child['coupon_id']===$coupon_id && $child['enabled'] && $child['parent_enabled'] && $this->claim_and_consume($code,$atts['benefit'])) {
+                    $token=hash_hmac('sha256',$coupon_id.'|'.$this->identity_hash(),wp_salt('auth'));
+                    setcookie($cookie,$token,time()+30*DAY_IN_SECONDS,COOKIEPATH ?: '/',COOKIE_DOMAIN,is_ssl(),true);
+                    $_COOKIE[$cookie]=$token;
+                    return do_shortcode($content);
+                }
+                return '<p class="bzj-cc-error">The code is invalid or this content entitlement has already been used.</p>';
+            }
+            if (defined('DONOTCACHEPAGE') === false) define('DONOTCACHEPAGE',true);
+            ob_start(); ?>
+            <form method="post" class="bzj-cc-gate">
+                <?php wp_nonce_field('bzj_cc_gate_'.$coupon_id,'bzj_cc_gate_nonce'); ?>
+                <p><?php echo esc_html($atts['message']); ?></p>
+                <input name="bzj_cc_gate_code" type="text" maxlength="100" required autocomplete="off">
+                <button type="submit">Unlock content</button>
+            </form>
+            <?php return ob_get_clean();
+        }
+
+        public function register_cookie_gate() {
+            // Intentionally no global content interception: protection is applied at shortcode render time.
+        }
+
+        public function front_styles() {
+            $css='.bzj-cc-redeem,.bzj-cc-gate{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:1rem 0}.bzj-cc-redeem input,.bzj-cc-gate input{max-width:22rem;padding:.6rem}.bzj-cc-redeem button,.bzj-cc-gate button{padding:.6rem 1rem;cursor:pointer}.bzj-cc-error{color:#a00}';
+            wp_register_style('bzj-wc-cc-inline',false,array(),BZJ_WC_CC_VERSION);
+            wp_enqueue_style('bzj-wc-cc-inline'); wp_add_inline_style('bzj-wc-cc-inline',$css);
+        }
+
+        public function export_codes() {
+            if (!current_user_can('manage_woocommerce')) wp_die('Insufficient permissions.');
+            check_admin_referer('bzj_wc_cc_export');
+            $coupon_id=absint($_POST['coupon_id']); $p=$this->get_parent($coupon_id);
+            if (!$p) wp_die('No child codes exist for this coupon.');
+            nocache_headers();
+            header('Content-Type: text/csv; charset=utf-8');
+            header('Content-Disposition: attachment; filename="buzzjuice-child-codes-' . $coupon_id . '.csv"');
+            $out=fopen('php://output','w');
+            fputcsv($out,array('child_code'));
+            $last=0;
+            do {
+                $stmt=$this->db->prepare('SELECT id,code FROM ' . $this->table('codes') . ' WHERE parent_id=? AND id>? ORDER BY id ASC LIMIT 1000');
+                $stmt->bind_param('ii',$p['id'],$last); $stmt->execute(); $res=$stmt->get_result(); $n=0;
+                while ($row=$res->fetch_assoc()) {
+                    $last=(int)$row['id']; $value=$row['code'];
+                    if (preg_match('/^[=+\-@]/',$value)) $value="'".$value;
+                    fputcsv($out,array($value)); $n++;
+                }
+                $stmt->close();
+            } while ($n===1000);
+            fclose($out); exit;
+        }
+
+        public function toggle_code() {
+            if (!current_user_can('manage_woocommerce')) wp_die('Insufficient permissions.');
+            check_admin_referer('bzj_wc_cc_toggle');
+            $id=absint($_POST['code_id']);
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('codes') . ' SET enabled=IF(enabled=1,0,1) WHERE id=?');
+            $stmt->bind_param('i',$id); $stmt->execute(); $stmt->close();
+            wp_safe_redirect(wp_get_referer() ?: admin_url('admin.php?page=bzj-wc-child-codes')); exit;
+        }
+
+        public function handle_redeem_post() {
+            // Reserved for addon-provided redemption actions.
+        }
+
+        public function log_audit($event,$code_id=null,$coupon_id=null,$order_id=null,$details=array()) {
+            if (!$this->db || !$this->ready) return;
+            $actor=get_current_user_id(); $json=$details ? wp_json_encode($details) : null; $now=current_time('mysql',true);
+            $stmt=$this->db->prepare('INSERT INTO ' . $this->table('audit') . ' (actor_id,event,code_id,coupon_id,order_id,details,created_at) VALUES (?,?,?,?,?,?,?)');
+            $stmt->bind_param('isiiiss',$actor,$event,$code_id,$coupon_id,$order_id,$json,$now);
+            $stmt->execute(); $stmt->close();
+        }
+
+        private function load_addons() {
+            $files=glob(BZJ_WC_CC_DIR . '/bzj-wc_coupons-child_codes-addon_*.php');
+            if (!$files) return;
+            sort($files,SORT_STRING);
+            foreach ($files as $file) {
+                if (realpath($file)===realpath(BZJ_WC_CC_FILE)) continue;
+                require_once $file;
+            }
+            do_action('bzj_wc_cc_addons_loaded',__CLASS__);
+        }
+
+        // Addon-facing helpers. Addons should use these rather than accessing internal properties.
+        public function get_parent_setting($coupon_id,$key,$default=null) {
+            $p=$this->get_parent($coupon_id);
+            return $p && array_key_exists($key,$p) ? $p[$key] : $default;
+        }
+
+        public function update_parent_setting($coupon_id,$key,$value) {
+            $allowed=array('enabled','format_type','prefix','separator','code_length','charset','uses_per_benefit','max_codes');
+            if (!in_array($key,$allowed,true)) return false;
+            $p=$this->get_parent($coupon_id); if (!$p) return false;
+            $p[$key]=$value;
+            $this->upsert_parent($coupon_id,(int)$p['enabled'],$p['format_type'],$p['prefix'],$p['separator'],(int)$p['code_length'],$p['charset'],(int)$p['uses_per_benefit'],(int)$p['max_codes']);
+            return true;
+        }
+
+        public function get_code_by_id($id) {
+            $stmt=$this->db->prepare('SELECT * FROM ' . $this->table('codes') . ' WHERE id=?');
+            $stmt->bind_param('i',$id); $stmt->execute(); $row=$stmt->get_result()->fetch_assoc(); $stmt->close(); return $row ?: null;
+        }
+
+        public function get_code_attr($id,$key) {
+            $allowed=array('code','enabled','parent_id','batch_id','serial_no');
+            if (!in_array($key,$allowed,true)) return null;
+            $row=$this->get_code_by_id($id); return $row ? $row[$key] : null;
+        }
+
+        public function set_code_attr($id,$key,$value) {
+            if ($key!=='enabled') return false;
+            $value=(int)(bool)$value;
+            $stmt=$this->db->prepare('UPDATE ' . $this->table('codes') . ' SET enabled=? WHERE id=?');
+            $stmt->bind_param('ii',$value,$id); $ok=$stmt->execute(); $stmt->close(); return $ok;
+        }
+
+        public function validate_code_for_channel($code,$channel='discount') {
+            $row=$this->find_code($code);
+            return $row && $row['enabled'] && $row['parent_enabled'] && $this->benefit_available((int)$row['id'],$channel,$this->identity_hash());
+        }
+
+        public function detect_addons() {
+            return glob(BZJ_WC_CC_DIR . '/bzj-wc_coupons-child_codes-addon_*.php') ?: array();
+        }
+    }
+
+    add_action('plugins_loaded',function(){ BZJ_WC_Child_Codes::boot(); },5);
+}
+
 
 <<STOP CHATGPT-6>>
+
+<<START CHATGPT-7>>
+
+NULL
+
+<<STOP CHATGPT-7>>
 
 <<START GITHUB-1>>
 
